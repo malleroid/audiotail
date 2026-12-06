@@ -9,6 +9,8 @@ unsafe extern "C" {
 }
 
 pub struct AudioProcess {
+    /// The Core Audio process object ID, which taps take.
+    pub object: u32,
     pub pid: Option<sys::Pid>,
     pub bundle_id: String,
     pub running_output: bool,
@@ -23,6 +25,7 @@ pub fn list() -> Result<Vec<AudioProcess>, String> {
         .map(|p| {
             let pid = p.pid().ok();
             AudioProcess {
+                object: p.0.0,
                 pid,
                 bundle_id: p.bundle_id().map(|s| s.to_string()).unwrap_or_default(),
                 running_output: p.is_running_output().unwrap_or(false),

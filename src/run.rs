@@ -1,0 +1,189 @@
+use std::{
+    ffi::c_int,
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::RecvTimeoutError,
+    },
+    time::{Duration, Instant},
+};
+
+use crate::{
+    capture::Capture,
+    launch_services, pcm,
+    processes::{self, AudioProcess},
+    targets::App,
+};
+
+const SIGINT: c_int = 2;
+const SIGTERM: c_int = 15;
+
+/// How long the main loop waits at most before checking for a stop signal.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
+}
+
+extern "C" fn request_stop(_signum: c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+struct WatchedApp {
+    app: App,
+    warned_not_found: bool,
+}
+
+/// Streams the audio of `bundle_ids`' processes to stdout as s16le mono, at the tap's
+/// sample rate, until stdout closes or a SIGINT / SIGTERM arrives.
+pub fn run(bundle_ids: Vec<String>, poll_interval: Duration) -> ExitCode {
+    unsafe {
+        signal(SIGINT, request_stop);
+        signal(SIGTERM, request_stop);
+    }
+
+    let mut apps: Vec<WatchedApp> = bundle_ids
+        .into_iter()
+        .map(|id| WatchedApp {
+            app: App::new(id),
+            warned_not_found: false,
+        })
+        .collect();
+    let mut capture: Option<Capture> = None;
+    let mut waiting_logged = false;
+    let mut stdout = io::stdout().lock();
+    let mut out = Vec::new();
+    let mut next_poll = Instant::now();
+
+    while !STOP.load(Ordering::Relaxed) {
+        if Instant::now() >= next_poll {
+            if let Err(e) = sync(&mut apps, &mut capture, &mut waiting_logged) {
+                eprintln!("audiotail: {e}");
+                return ExitCode::FAILURE;
+            }
+            if let Some(dropped) = capture.as_ref().map(Capture::take_dropped_frames)
+                && dropped > 0
+            {
+                eprintln!("audiotail: dropped {dropped} frames");
+            }
+            next_poll = Instant::now() + poll_interval;
+        }
+
+        let timeout = next_poll
+            .saturating_duration_since(Instant::now())
+            .min(STOP_CHECK_INTERVAL);
+        let Some(capture) = &capture else {
+            std::thread::sleep(timeout);
+            continue;
+        };
+        let chunk = match capture.recv_timeout(timeout) {
+            Ok(chunk) => chunk,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                eprintln!("audiotail: the capture stopped unexpectedly");
+                return ExitCode::FAILURE;
+            }
+        };
+        out.clear();
+        pcm::append_s16le(&chunk, &mut out);
+        capture.recycle(chunk);
+        match stdout.write_all(&out).and_then(|()| stdout.flush()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(e) => {
+                eprintln!("audiotail: writing to stdout failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Re-resolves the apps and their processes, and points the tap at them.
+fn sync(
+    apps: &mut [WatchedApp],
+    capture: &mut Option<Capture>,
+    waiting_logged: &mut bool,
+) -> Result<(), String> {
+    let targets = find_targets(apps)?;
+    let objects: Vec<u32> = targets.iter().map(|p| p.object).collect();
+
+    if let Some(current) = capture
+        && current.processes() != objects
+    {
+        match current.set_processes(&objects) {
+            Ok(()) => log_targets(&targets, current.sample_rate()),
+            Err(e) => {
+                eprintln!("audiotail: {e}; recreating the capture");
+                *capture = None;
+            }
+        }
+    }
+
+    if capture.is_none() {
+        match Capture::start(&objects) {
+            Ok(started) => {
+                log_targets(&targets, started.sample_rate());
+                *capture = Some(started);
+                *waiting_logged = false;
+            }
+            // A tap may not accept an empty process list; wait for a process to show up.
+            Err(e) if objects.is_empty() => {
+                if !*waiting_logged {
+                    eprintln!("audiotail: no matching process; waiting ({e})");
+                    *waiting_logged = true;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn find_targets(apps: &mut [WatchedApp]) -> Result<Vec<AudioProcess>, String> {
+    for watched in apps.iter_mut() {
+        // Looked up on every poll so that moved or reinstalled apps are followed.
+        watched.app.bundle_paths = launch_services::app_bundle_paths(&watched.app.bundle_id);
+        let not_found = watched.app.bundle_paths.is_empty();
+        if not_found && !watched.warned_not_found {
+            eprintln!(
+                "audiotail: no .app found for {}; matching by bundle ID only",
+                watched.app.bundle_id
+            );
+        }
+        watched.warned_not_found = not_found;
+    }
+
+    let mut targets: Vec<AudioProcess> = processes::list()?
+        .into_iter()
+        .filter(|p| {
+            let executable = p.path.as_deref().map(Path::new);
+            apps.iter()
+                .any(|watched| watched.app.owns(&p.bundle_id, executable))
+        })
+        .collect();
+    targets.sort_by_key(|p| p.object);
+    Ok(targets)
+}
+
+fn log_targets(targets: &[AudioProcess], sample_rate: f64) {
+    eprintln!(
+        "audiotail: tapping {} process(es) at {sample_rate} Hz",
+        targets.len()
+    );
+    for p in targets {
+        eprintln!(
+            "audiotail:   pid {} {}",
+            p.pid.map_or_else(|| "?".to_string(), |pid| pid.to_string()),
+            if p.bundle_id.is_empty() {
+                "-"
+            } else {
+                &p.bundle_id
+            },
+        );
+    }
+}
