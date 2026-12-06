@@ -1,17 +1,50 @@
 #[cfg(target_os = "macos")]
+mod capture;
+#[cfg(target_os = "macos")]
+mod launch_services;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod pcm;
+#[cfg(target_os = "macos")]
 mod processes;
+#[cfg(target_os = "macos")]
+mod run;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod targets;
 
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, builder::NonEmptyStringValueParser};
 
 /// Stream the audio of selected apps to stdout as PCM.
+///
+/// Writes s16le mono at the sample rate of the output device; logs go to stderr.
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Args {
     /// List the processes known to Core Audio and exit.
     #[arg(long)]
     list: bool,
+
+    /// Bundle ID of the app to capture (the app itself, not its helpers). Repeatable.
+    ///
+    /// Captures the processes whose executable is inside the app's .app bundle, or whose
+    /// bundle ID is this one or starts with it followed by a dot.
+    #[arg(
+        long = "app",
+        value_name = "BUNDLE_ID",
+        required_unless_present = "list",
+        value_parser = NonEmptyStringValueParser::new(),
+    )]
+    apps: Vec<String>,
+
+    /// Interval between re-scans of the processes, in milliseconds.
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 1000,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    poll_ms: u64,
 }
 
 fn main() -> ExitCode {
@@ -19,7 +52,17 @@ fn main() -> ExitCode {
     if args.list {
         return list();
     }
-    eprintln!("audiotail: capturing is not implemented yet; use --list");
+    capture(args.apps, std::time::Duration::from_millis(args.poll_ms))
+}
+
+#[cfg(target_os = "macos")]
+fn capture(apps: Vec<String>, poll_interval: std::time::Duration) -> ExitCode {
+    run::run(apps, poll_interval)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture(_apps: Vec<String>, _poll_interval: std::time::Duration) -> ExitCode {
+    eprintln!("audiotail: only macOS is supported");
     ExitCode::FAILURE
 }
 
@@ -76,7 +119,35 @@ fn list() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_tsv_field;
+    use clap::{CommandFactory, Parser};
+
+    use super::{Args, escape_tsv_field};
+
+    #[test]
+    fn args_definition_is_valid() {
+        Args::command().debug_assert();
+    }
+
+    #[test]
+    fn app_is_required_without_list() {
+        assert!(Args::try_parse_from(["audiotail"]).is_err());
+        assert!(Args::try_parse_from(["audiotail", "--list"]).is_ok());
+    }
+
+    #[test]
+    fn app_is_repeatable_and_poll_has_a_default() {
+        let args =
+            Args::try_parse_from(["audiotail", "--app", "com.hnc.Discord", "--app", "us.zoom"])
+                .unwrap();
+        assert_eq!(args.apps, ["com.hnc.Discord", "us.zoom"]);
+        assert_eq!(args.poll_ms, 1000);
+    }
+
+    #[test]
+    fn empty_app_and_zero_poll_are_rejected() {
+        assert!(Args::try_parse_from(["audiotail", "--app", ""]).is_err());
+        assert!(Args::try_parse_from(["audiotail", "--app", "a.b", "--poll-ms", "0"]).is_err());
+    }
 
     #[test]
     fn plain_text_is_unchanged() {
