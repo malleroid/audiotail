@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     capture::Capture,
-    launch_services, pcm,
+    launch_services, log, pcm,
     processes::{self, AudioProcess},
     resample::Resampler,
     targets::App,
@@ -65,13 +65,16 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
     while !STOP.load(Ordering::Relaxed) {
         if Instant::now() >= next_poll {
             if let Err(e) = sync(&mut apps, &mut capture, &mut waiting_logged, output_rate) {
-                eprintln!("audiotail: {e}");
+                log::error(&e, &[]);
                 return ExitCode::FAILURE;
             }
             if let Some(dropped) = capture.as_ref().map(Capture::take_dropped_frames)
                 && dropped > 0
             {
-                eprintln!("audiotail: dropped {dropped} frames");
+                log::warning(
+                    &format!("dropped {dropped} frames"),
+                    &["The reader of stdout is not keeping up."],
+                );
             }
             next_poll = Instant::now() + poll_interval;
         }
@@ -87,7 +90,7 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
             Ok(chunk) => chunk,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
-                eprintln!("audiotail: the capture stopped unexpectedly");
+                log::error("the capture stopped unexpectedly", &[]);
                 return ExitCode::FAILURE;
             }
         };
@@ -108,7 +111,7 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
             Err(e) => {
-                eprintln!("audiotail: writing to stdout failed: {e}");
+                log::error("writing to stdout failed", &[&e.to_string()]);
                 return ExitCode::FAILURE;
             }
         }
@@ -132,7 +135,7 @@ fn sync(
         match current.set_processes(&objects) {
             Ok(()) => log_targets(&targets, tap_rate(current), output_rate),
             Err(e) => {
-                eprintln!("audiotail: {e}; recreating the capture");
+                log::warning("recreating the capture", &[&e]);
                 *capture = None;
             }
         }
@@ -148,7 +151,7 @@ fn sync(
             // A tap may not accept an empty process list; wait for a process to show up.
             Err(e) if objects.is_empty() => {
                 if !*waiting_logged {
-                    eprintln!("audiotail: no matching process; waiting ({e})");
+                    log::info("no matching process yet; waiting", &[&e]);
                     *waiting_logged = true;
                 }
             }
@@ -164,9 +167,9 @@ fn find_targets(apps: &mut [WatchedApp]) -> Result<Vec<AudioProcess>, String> {
         watched.app.bundle_paths = launch_services::app_bundle_paths(&watched.app.bundle_id);
         let not_found = watched.app.bundle_paths.is_empty();
         if not_found && !watched.warned_not_found {
-            eprintln!(
-                "audiotail: no .app found for {}; matching by bundle ID only",
-                watched.app.bundle_id
+            log::warning(
+                &format!("no .app found for {}", watched.app.bundle_id),
+                &["Matching processes by bundle ID only."],
             );
         }
         watched.warned_not_found = not_found;
@@ -190,19 +193,31 @@ fn tap_rate(capture: &Capture) -> u32 {
 }
 
 fn log_targets(targets: &[AudioProcess], tap_rate: u32, output_rate: u32) {
-    eprintln!(
-        "audiotail: tapping {} process(es) at {tap_rate} Hz, writing {output_rate} Hz",
-        targets.len()
-    );
-    for p in targets {
-        eprintln!(
-            "audiotail:   pid {} {}",
-            p.pid.map_or_else(|| "?".to_string(), |pid| pid.to_string()),
-            if p.bundle_id.is_empty() {
-                "-"
+    let lines: Vec<String> = targets
+        .iter()
+        .map(|p| {
+            format!(
+                "pid {:<6} {}",
+                p.pid.map_or_else(|| "?".to_string(), |pid| pid.to_string()),
+                if p.bundle_id.is_empty() {
+                    "-"
+                } else {
+                    &p.bundle_id
+                },
+            )
+        })
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    log::info(
+        &format!(
+            "capturing {} {} ({tap_rate} Hz -> {output_rate} Hz)",
+            targets.len(),
+            if targets.len() == 1 {
+                "process"
             } else {
-                &p.bundle_id
+                "processes"
             },
-        );
-    }
+        ),
+        &lines,
+    );
 }
