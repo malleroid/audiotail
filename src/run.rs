@@ -1,7 +1,7 @@
 use std::{
     ffi::c_int,
-    io::{self, Write},
-    path::Path,
+    io,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,8 +11,10 @@ use std::{
 };
 
 use crate::{
+    CaptureOptions,
     capture::Capture,
-    launch_services, log, pcm,
+    launch_services, log,
+    output::{self, LocalTime, Output},
     processes::{self, AudioProcess},
     resample::Resampler,
     silence::{SILENT_SECONDS, SilenceWatch},
@@ -40,14 +42,62 @@ struct WatchedApp {
     warned_not_found: bool,
 }
 
-/// Streams the audio of `bundle_ids`' processes to stdout as s16le mono at `output_rate`,
-/// until stdout closes or a SIGINT / SIGTERM arrives.
-pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -> ExitCode {
+/// Streams the audio of the apps' processes as s16le mono at the output rate, to stdout or a
+/// file, until the output closes or fills up, or a SIGINT / SIGTERM arrives.
+pub fn run(options: CaptureOptions) -> ExitCode {
+    let mut output = match &options.output {
+        None => Output::stdout(),
+        Some(path) => match Output::open(path, options.force, options.output_rate, || {
+            auto_stem(&options.bundle_ids)
+        }) {
+            Ok(output) => output,
+            Err(e) => {
+                let hint: Vec<&str> = e.hint.as_deref().into_iter().collect();
+                log::error(&e.summary, &hint);
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    if output.path().is_some() {
+        log::info(&format!("writing to {}", output.name()), &[]);
+    }
+
     unsafe {
         signal(SIGINT, request_stop);
         signal(SIGTERM, request_stop);
     }
 
+    let code = stream(options, &mut output);
+    // Also after a failed write: the WAV header then still covers what was written.
+    if let Err(e) = output.finish() {
+        log::error(
+            &format!("finishing {} failed", output.name()),
+            &[&e.to_string()],
+        );
+        return ExitCode::FAILURE;
+    }
+    code
+}
+
+/// `<app>-<date>_<time>` for a file in a directory given with `-o`.
+fn auto_stem(bundle_ids: &[String]) -> String {
+    let label = match bundle_ids {
+        [bundle_id] => {
+            let paths = launch_services::app_bundle_paths(bundle_id);
+            output::app_label(bundle_id, paths.first().map(PathBuf::as_path))
+        }
+        _ => "audiotail".to_string(),
+    };
+    output::auto_stem(&label, LocalTime::now())
+}
+
+fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
+    let CaptureOptions {
+        bundle_ids,
+        poll_interval,
+        output_rate,
+        ..
+    } = options;
     let mut apps: Vec<WatchedApp> = bundle_ids
         .into_iter()
         .map(|id| WatchedApp {
@@ -60,9 +110,7 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
     let mut waiting_logged = false;
     let mut playing = false;
     let mut silence = SilenceWatch::default();
-    let mut stdout = io::stdout().lock();
     let mut resampled = Vec::new();
-    let mut out = Vec::new();
     let mut next_poll = Instant::now();
 
     while !STOP.load(Ordering::Relaxed) {
@@ -77,10 +125,11 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
             if let Some(dropped) = capture.as_ref().map(Capture::take_dropped_frames)
                 && dropped > 0
             {
-                log::warning(
-                    &format!("dropped {dropped} frames"),
-                    &["The reader of stdout is not keeping up."],
-                );
+                let detail = match output.path() {
+                    None => "The reader of stdout is not keeping up.".to_string(),
+                    Some(path) => format!("Writing to {} is not keeping up.", path.display()),
+                };
+                log::warning(&format!("dropped {dropped} frames"), &[&detail]);
             }
             next_poll = Instant::now() + poll_interval;
         }
@@ -124,13 +173,21 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
             .expect("set just above")
             .process(&chunk, &mut resampled);
         capture.recycle(chunk);
-        out.clear();
-        pcm::append_s16le(&resampled, &mut out);
-        match stdout.write_all(&out).and_then(|()| stdout.flush()) {
-            Ok(()) => {}
+        match output.write(&resampled) {
+            Ok(true) => {}
+            Ok(false) => {
+                log::warning(
+                    &format!("{} reached the 4 GB limit of WAV; stopping", output.name()),
+                    &["Start another recording to keep going."],
+                );
+                break;
+            }
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
             Err(e) => {
-                log::error("writing to stdout failed", &[&e.to_string()]);
+                log::error(
+                    &format!("writing to {} failed", output.name()),
+                    &[&e.to_string()],
+                );
                 return ExitCode::FAILURE;
             }
         }

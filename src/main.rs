@@ -4,6 +4,8 @@ mod capture;
 mod launch_services;
 mod log;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod output;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod pcm;
 #[cfg(target_os = "macos")]
 mod processes;
@@ -15,8 +17,10 @@ mod run;
 mod silence;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod targets;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod wav;
 
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use clap::{Parser, builder::NonEmptyStringValueParser};
 
@@ -59,6 +63,27 @@ struct Args {
         value_parser = clap::value_parser!(u32).range(8_000..=192_000),
     )]
     rate: u32,
+
+    /// Write to this file instead of stdout; `-` is stdout.
+    ///
+    /// A name ending in .wav gets a WAV file, any other a raw one (s16le mono, no header).
+    /// An existing directory gets a WAV file named after the app and the start time.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
+
+    /// Overwrite the file given with --output if it exists.
+    #[arg(long, requires = "output")]
+    force: bool,
+}
+
+/// What to capture and where to write it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct CaptureOptions {
+    pub bundle_ids: Vec<String>,
+    pub poll_interval: Duration,
+    pub output_rate: u32,
+    pub output: Option<PathBuf>,
+    pub force: bool,
 }
 
 fn main() -> ExitCode {
@@ -66,20 +91,22 @@ fn main() -> ExitCode {
     if args.list {
         return list();
     }
-    capture(
-        args.apps,
-        std::time::Duration::from_millis(args.poll_ms),
-        args.rate,
-    )
+    capture(CaptureOptions {
+        bundle_ids: args.apps,
+        poll_interval: Duration::from_millis(args.poll_ms),
+        output_rate: args.rate,
+        output: args.output,
+        force: args.force,
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn capture(apps: Vec<String>, poll_interval: std::time::Duration, rate: u32) -> ExitCode {
-    run::run(apps, poll_interval, rate)
+fn capture(options: CaptureOptions) -> ExitCode {
+    run::run(options)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn capture(_apps: Vec<String>, _poll_interval: std::time::Duration, _rate: u32) -> ExitCode {
+fn capture(_options: CaptureOptions) -> ExitCode {
     log::error("only macOS is supported", &[]);
     ExitCode::FAILURE
 }
