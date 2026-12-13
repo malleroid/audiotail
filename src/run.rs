@@ -15,6 +15,7 @@ use crate::{
     launch_services, log, pcm,
     processes::{self, AudioProcess},
     resample::Resampler,
+    silence::{SILENT_SECONDS, SilenceWatch},
     targets::App,
 };
 
@@ -57,6 +58,8 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
     let mut capture: Option<Capture> = None;
     let mut resampler: Option<Resampler> = None;
     let mut waiting_logged = false;
+    let mut playing = false;
+    let mut silence = SilenceWatch::default();
     let mut stdout = io::stdout().lock();
     let mut resampled = Vec::new();
     let mut out = Vec::new();
@@ -64,9 +67,12 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
 
     while !STOP.load(Ordering::Relaxed) {
         if Instant::now() >= next_poll {
-            if let Err(e) = sync(&mut apps, &mut capture, &mut waiting_logged, output_rate) {
-                log::error(&e, &[]);
-                return ExitCode::FAILURE;
+            match sync(&mut apps, &mut capture, &mut waiting_logged, output_rate) {
+                Ok(any_playing) => playing = any_playing,
+                Err(e) => {
+                    log::error(&e, &[]);
+                    return ExitCode::FAILURE;
+                }
             }
             if let Some(dropped) = capture.as_ref().map(Capture::take_dropped_frames)
                 && dropped > 0
@@ -94,6 +100,19 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
                 return ExitCode::FAILURE;
             }
         };
+        if silence.observe(&chunk, capture.sample_rate(), playing) {
+            log::warning(
+                &format!("no sound for {SILENT_SECONDS} s, though the apps are playing"),
+                &[
+                    "- Check that sound is actually playing (not paused, muted,\n  \
+                     or a quiet moment in a call).",
+                    "- If you can hear it, the terminal app may lack the permission\n  \
+                     to record system audio. Allow it under System Settings >\n  \
+                     Privacy & Security > Screen & System Audio Recording >\n  \
+                     System Audio Recording Only, then restart the terminal app.",
+                ],
+            );
+        }
         // A recreated capture may come with another sample rate.
         let input_rate = tap_rate(capture);
         if resampler.as_ref().map(Resampler::input_rate) != Some(input_rate) {
@@ -119,15 +138,17 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -
     ExitCode::SUCCESS
 }
 
-/// Re-resolves the apps and their processes, and points the tap at them.
+/// Re-resolves the apps and their processes, and points the tap at them. Returns whether any
+/// of them is playing audio.
 fn sync(
     apps: &mut [WatchedApp],
     capture: &mut Option<Capture>,
     waiting_logged: &mut bool,
     output_rate: u32,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let targets = find_targets(apps)?;
     let objects: Vec<u32> = targets.iter().map(|p| p.object).collect();
+    let playing = targets.iter().any(|p| p.running_output);
 
     if let Some(current) = capture
         && current.processes() != objects
@@ -158,7 +179,7 @@ fn sync(
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(playing)
 }
 
 fn find_targets(apps: &mut [WatchedApp]) -> Result<Vec<AudioProcess>, String> {
