@@ -14,6 +14,7 @@ use crate::{
     capture::Capture,
     launch_services, pcm,
     processes::{self, AudioProcess},
+    resample::Resampler,
     targets::App,
 };
 
@@ -38,9 +39,9 @@ struct WatchedApp {
     warned_not_found: bool,
 }
 
-/// Streams the audio of `bundle_ids`' processes to stdout as s16le mono, at the tap's
-/// sample rate, until stdout closes or a SIGINT / SIGTERM arrives.
-pub fn run(bundle_ids: Vec<String>, poll_interval: Duration) -> ExitCode {
+/// Streams the audio of `bundle_ids`' processes to stdout as s16le mono at `output_rate`,
+/// until stdout closes or a SIGINT / SIGTERM arrives.
+pub fn run(bundle_ids: Vec<String>, poll_interval: Duration, output_rate: u32) -> ExitCode {
     unsafe {
         signal(SIGINT, request_stop);
         signal(SIGTERM, request_stop);
@@ -54,14 +55,16 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration) -> ExitCode {
         })
         .collect();
     let mut capture: Option<Capture> = None;
+    let mut resampler: Option<Resampler> = None;
     let mut waiting_logged = false;
     let mut stdout = io::stdout().lock();
+    let mut resampled = Vec::new();
     let mut out = Vec::new();
     let mut next_poll = Instant::now();
 
     while !STOP.load(Ordering::Relaxed) {
         if Instant::now() >= next_poll {
-            if let Err(e) = sync(&mut apps, &mut capture, &mut waiting_logged) {
+            if let Err(e) = sync(&mut apps, &mut capture, &mut waiting_logged, output_rate) {
                 eprintln!("audiotail: {e}");
                 return ExitCode::FAILURE;
             }
@@ -88,9 +91,19 @@ pub fn run(bundle_ids: Vec<String>, poll_interval: Duration) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        out.clear();
-        pcm::append_s16le(&chunk, &mut out);
+        // A recreated capture may come with another sample rate.
+        let input_rate = tap_rate(capture);
+        if resampler.as_ref().map(Resampler::input_rate) != Some(input_rate) {
+            resampler = Some(Resampler::new(input_rate, output_rate));
+        }
+        resampled.clear();
+        resampler
+            .as_mut()
+            .expect("set just above")
+            .process(&chunk, &mut resampled);
         capture.recycle(chunk);
+        out.clear();
+        pcm::append_s16le(&resampled, &mut out);
         match stdout.write_all(&out).and_then(|()| stdout.flush()) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
@@ -108,6 +121,7 @@ fn sync(
     apps: &mut [WatchedApp],
     capture: &mut Option<Capture>,
     waiting_logged: &mut bool,
+    output_rate: u32,
 ) -> Result<(), String> {
     let targets = find_targets(apps)?;
     let objects: Vec<u32> = targets.iter().map(|p| p.object).collect();
@@ -116,7 +130,7 @@ fn sync(
         && current.processes() != objects
     {
         match current.set_processes(&objects) {
-            Ok(()) => log_targets(&targets, current.sample_rate()),
+            Ok(()) => log_targets(&targets, tap_rate(current), output_rate),
             Err(e) => {
                 eprintln!("audiotail: {e}; recreating the capture");
                 *capture = None;
@@ -127,7 +141,7 @@ fn sync(
     if capture.is_none() {
         match Capture::start(&objects) {
             Ok(started) => {
-                log_targets(&targets, started.sample_rate());
+                log_targets(&targets, tap_rate(&started), output_rate);
                 *capture = Some(started);
                 *waiting_logged = false;
             }
@@ -170,9 +184,14 @@ fn find_targets(apps: &mut [WatchedApp]) -> Result<Vec<AudioProcess>, String> {
     Ok(targets)
 }
 
-fn log_targets(targets: &[AudioProcess], sample_rate: f64) {
+/// The tap's sample rate in whole hertz (Core Audio reports it as a float).
+fn tap_rate(capture: &Capture) -> u32 {
+    capture.sample_rate().round() as u32
+}
+
+fn log_targets(targets: &[AudioProcess], tap_rate: u32, output_rate: u32) {
     eprintln!(
-        "audiotail: tapping {} process(es) at {sample_rate} Hz",
+        "audiotail: tapping {} process(es) at {tap_rate} Hz, writing {output_rate} Hz",
         targets.len()
     );
     for p in targets {

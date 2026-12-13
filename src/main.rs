@@ -6,6 +6,8 @@ mod launch_services;
 mod pcm;
 #[cfg(target_os = "macos")]
 mod processes;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod resample;
 #[cfg(target_os = "macos")]
 mod run;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -17,7 +19,7 @@ use clap::{Parser, builder::NonEmptyStringValueParser};
 
 /// Stream the audio of selected apps to stdout as PCM.
 ///
-/// Writes s16le mono at the sample rate of the output device; logs go to stderr.
+/// Writes s16le mono at --rate; logs go to stderr.
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Args {
@@ -45,6 +47,15 @@ struct Args {
         value_parser = clap::value_parser!(u64).range(1..),
     )]
     poll_ms: u64,
+
+    /// Sample rate of the output, in Hz.
+    #[arg(
+        long,
+        value_name = "HZ",
+        default_value_t = 16_000,
+        value_parser = clap::value_parser!(u32).range(8_000..=192_000),
+    )]
+    rate: u32,
 }
 
 fn main() -> ExitCode {
@@ -52,16 +63,20 @@ fn main() -> ExitCode {
     if args.list {
         return list();
     }
-    capture(args.apps, std::time::Duration::from_millis(args.poll_ms))
+    capture(
+        args.apps,
+        std::time::Duration::from_millis(args.poll_ms),
+        args.rate,
+    )
 }
 
 #[cfg(target_os = "macos")]
-fn capture(apps: Vec<String>, poll_interval: std::time::Duration) -> ExitCode {
-    run::run(apps, poll_interval)
+fn capture(apps: Vec<String>, poll_interval: std::time::Duration, rate: u32) -> ExitCode {
+    run::run(apps, poll_interval, rate)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn capture(_apps: Vec<String>, _poll_interval: std::time::Duration) -> ExitCode {
+fn capture(_apps: Vec<String>, _poll_interval: std::time::Duration, _rate: u32) -> ExitCode {
     eprintln!("audiotail: only macOS is supported");
     ExitCode::FAILURE
 }
@@ -141,6 +156,17 @@ mod tests {
                 .unwrap();
         assert_eq!(args.apps, ["com.hnc.Discord", "us.zoom"]);
         assert_eq!(args.poll_ms, 1000);
+        assert_eq!(args.rate, 16_000);
+    }
+
+    #[test]
+    fn rate_outside_the_range_is_rejected() {
+        let parse =
+            |rate: &str| Args::try_parse_from(["audiotail", "--app", "a.b", "--rate", rate]);
+        assert!(parse("7999").is_err());
+        assert!(parse("192001").is_err());
+        assert_eq!(parse("8000").unwrap().rate, 8_000);
+        assert_eq!(parse("192000").unwrap().rate, 192_000);
     }
 
     #[test]
