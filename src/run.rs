@@ -12,6 +12,7 @@ use std::{
 
 use crate::{
     CaptureOptions,
+    auto_stop::AutoStop,
     capture::Capture,
     launch_services, log,
     output::{self, LocalTime, Output},
@@ -43,7 +44,8 @@ struct WatchedApp {
 }
 
 /// Streams the audio of the apps' processes as s16le mono at the output rate, to stdout or a
-/// file, until the output closes or fills up, or a SIGINT / SIGTERM arrives.
+/// file, until the output closes or fills up, silence lasts `--stop-after-silence`, or a
+/// SIGINT / SIGTERM arrives.
 pub fn run(options: CaptureOptions) -> ExitCode {
     let mut output = match &options.output {
         None => Output::stdout(),
@@ -96,8 +98,10 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
         bundle_ids,
         poll_interval,
         output_rate,
+        stop_after_silence,
         ..
     } = options;
+    let mut auto_stop = stop_after_silence.map(AutoStop::new);
     let mut apps: Vec<WatchedApp> = bundle_ids
         .into_iter()
         .map(|id| WatchedApp {
@@ -114,6 +118,19 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
     let mut next_poll = Instant::now();
 
     while !STOP.load(Ordering::Relaxed) {
+        // Checked on every turn, also while no chunk arrives (no process, or nothing plays).
+        if let Some(auto_stop) = &auto_stop
+            && auto_stop.should_stop(Instant::now())
+        {
+            log::info(
+                &format!(
+                    "no sound for {} min; stopping",
+                    auto_stop.limit().as_secs() / 60
+                ),
+                &[],
+            );
+            break;
+        }
         if Instant::now() >= next_poll {
             match sync(&mut apps, &mut capture, &mut waiting_logged, output_rate) {
                 Ok(any_playing) => playing = any_playing,
@@ -149,6 +166,9 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if let Some(auto_stop) = &mut auto_stop {
+            auto_stop.observe(&chunk, Instant::now());
+        }
         if silence.observe(&chunk, capture.sample_rate(), playing) {
             log::warning(
                 &format!("no sound for {SILENT_SECONDS} s, though the apps are playing"),

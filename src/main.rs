@@ -1,3 +1,5 @@
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod auto_stop;
 #[cfg(target_os = "macos")]
 mod capture;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -77,6 +79,13 @@ struct Args {
     /// Overwrite the file given with --output if it exists.
     #[arg(long, requires = "output")]
     force: bool,
+
+    /// Stop after this many minutes without sound; 0 never stops.
+    ///
+    /// Sound is a peak of -60 dBFS or more. The count starts at the first sound, so waiting
+    /// for a meeting to begin does not stop the recording.
+    #[arg(long, value_name = "MINUTES", default_value_t = 0)]
+    stop_after_silence: u32,
 }
 
 /// What to capture and where to write it.
@@ -87,6 +96,8 @@ pub struct CaptureOptions {
     pub output_rate: u32,
     pub output: Option<PathBuf>,
     pub force: bool,
+    /// How long silence may last before stopping; `None` never stops.
+    pub stop_after_silence: Option<Duration>,
 }
 
 fn main() -> ExitCode {
@@ -100,6 +111,8 @@ fn main() -> ExitCode {
         output_rate: args.rate,
         output: args.output,
         force: args.force,
+        stop_after_silence: (args.stop_after_silence > 0)
+            .then(|| Duration::from_secs(u64::from(args.stop_after_silence) * 60)),
     })
 }
 
@@ -190,6 +203,24 @@ mod tests {
         assert_eq!(args.apps, ["com.hnc.Discord", "us.zoom"]);
         assert_eq!(args.poll_ms, 1000);
         assert_eq!(args.rate, 16_000);
+    }
+
+    #[test]
+    fn stop_after_silence_takes_whole_minutes() {
+        let parse = |minutes: &str| {
+            Args::try_parse_from(["audiotail", "--app", "a.b", "--stop-after-silence", minutes])
+        };
+        assert_eq!(
+            Args::try_parse_from(["audiotail", "--app", "a.b"])
+                .unwrap()
+                .stop_after_silence,
+            0
+        );
+        assert_eq!(parse("15").unwrap().stop_after_silence, 15);
+        assert_eq!(parse("0").unwrap().stop_after_silence, 0);
+        assert!(parse("15m").is_err());
+        assert!(parse("1.5").is_err());
+        assert!(parse("-1").is_err());
     }
 
     #[test]
