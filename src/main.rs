@@ -2,6 +2,7 @@
 mod capture;
 #[cfg(target_os = "macos")]
 mod launch_services;
+mod log;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod pcm;
 #[cfg(target_os = "macos")]
@@ -10,6 +11,8 @@ mod processes;
 mod resample;
 #[cfg(target_os = "macos")]
 mod run;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod silence;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod targets;
 
@@ -77,7 +80,7 @@ fn capture(apps: Vec<String>, poll_interval: std::time::Duration, rate: u32) -> 
 
 #[cfg(not(target_os = "macos"))]
 fn capture(_apps: Vec<String>, _poll_interval: std::time::Duration, _rate: u32) -> ExitCode {
-    eprintln!("audiotail: only macOS is supported");
+    log::error("only macOS is supported", &[]);
     ExitCode::FAILURE
 }
 
@@ -86,7 +89,7 @@ fn list() -> ExitCode {
     let mut procs = match processes::list() {
         Ok(procs) => procs,
         Err(e) => {
-            eprintln!("audiotail: {e}");
+            log::error(&e, &[]);
             return ExitCode::FAILURE;
         }
     };
@@ -128,7 +131,7 @@ fn escape_tsv_field(s: &str) -> String {
 
 #[cfg(not(target_os = "macos"))]
 fn list() -> ExitCode {
-    eprintln!("audiotail: only macOS is supported");
+    log::error("only macOS is supported", &[]);
     ExitCode::FAILURE
 }
 
