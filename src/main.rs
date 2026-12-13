@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 mod capture;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod flac;
 #[cfg(target_os = "macos")]
 mod launch_services;
 mod log;
@@ -66,8 +68,9 @@ struct Args {
 
     /// Write to this file instead of stdout; `-` is stdout.
     ///
-    /// A name ending in .wav gets a WAV file, any other a raw one (s16le mono, no header).
-    /// An existing directory gets a WAV file named after the app and the start time.
+    /// A name ending in .wav gets a WAV file, .flac a FLAC file (rates up to 96000 Hz), any
+    /// other a raw one (s16le mono, no header). An existing directory gets a WAV file named
+    /// after the app and the start time.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
