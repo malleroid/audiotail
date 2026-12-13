@@ -54,6 +54,7 @@ impl Capture {
         if asbd.format != cat::AudioFormat::LINEAR_PCM
             || !asbd.format_flags.contains(cat::AudioFormatFlags::IS_FLOAT)
             || asbd.bits_per_channel != 32
+            || !(8_000.0..=768_000.0).contains(&asbd.sample_rate)
         {
             return Err(format!("unsupported tap format: {asbd:?}"));
         }
