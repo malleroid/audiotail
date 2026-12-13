@@ -1,10 +1,14 @@
+/// A sample in -1.0..=1.0 as signed 16-bit; out-of-range values are clamped.
+pub fn to_s16(sample: f32) -> i16 {
+    // NaN clamps to NaN, and `as` turns NaN into 0.
+    (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
+}
+
 /// Appends `samples` to `out` as signed 16-bit little-endian PCM.
 pub fn append_s16le(samples: &[f32], out: &mut Vec<u8>) {
     out.reserve(samples.len() * 2);
     for &sample in samples {
-        // NaN clamps to NaN, and `as` turns NaN into 0.
-        let value = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
-        out.extend_from_slice(&value.to_le_bytes());
+        out.extend_from_slice(&to_s16(sample).to_le_bytes());
     }
 }
 

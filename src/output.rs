@@ -1,5 +1,5 @@
-//! Where the audio goes: stdout, or a file given with `-o` (WAV when it ends in `.wav`, raw
-//! s16le otherwise).
+//! Where the audio goes: stdout, or a file given with `-o` (WAV for `.wav`, FLAC for `.flac`,
+//! raw s16le otherwise).
 
 use std::{
     ffi::{c_char, c_int, c_long},
@@ -8,18 +8,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{pcm, wav::WavWriter};
+use crate::{
+    flac::{self, FlacWriter},
+    pcm,
+    wav::WavWriter,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Raw,
     Wav,
+    Flac,
 }
 
 impl Format {
     pub fn for_path(path: &Path) -> Self {
         match path.extension() {
             Some(ext) if ext.eq_ignore_ascii_case("wav") => Self::Wav,
+            Some(ext) if ext.eq_ignore_ascii_case("flac") => Self::Flac,
             _ => Self::Raw,
         }
     }
@@ -28,6 +34,7 @@ impl Format {
         match self {
             Self::Raw => "raw",
             Self::Wav => "wav",
+            Self::Flac => "flac",
         }
     }
 }
@@ -36,14 +43,16 @@ enum Sink {
     Stdout(io::StdoutLock<'static>),
     Raw(File),
     Wav(WavWriter<File>),
+    Flac(Box<FlacWriter<File>>),
 }
 
-/// An open destination for s16le mono samples.
+/// An open destination for 16-bit mono samples.
 pub struct Output {
     sink: Sink,
     /// The file's path, or `None` for stdout.
     path: Option<PathBuf>,
     bytes: Vec<u8>,
+    shorts: Vec<i16>,
 }
 
 /// Why the output could not be opened: a summary and an optional hint.
@@ -73,6 +82,18 @@ impl Output {
         if path.as_os_str() == "-" {
             return Ok(Self::stdout());
         }
+        if !path.is_dir()
+            && Format::for_path(path) == Format::Flac
+            && sample_rate > flac::MAX_SAMPLE_RATE
+        {
+            return Err(OpenError {
+                summary: format!(
+                    "FLAC takes rates up to {} Hz, not {sample_rate}",
+                    flac::MAX_SAMPLE_RATE
+                ),
+                hint: Some("Lower --rate, or save as .wav.".to_string()),
+            });
+        }
         let (file, path, format) = if path.is_dir() {
             let format = Format::Wav;
             let (file, path) = create_unique(path, &auto_stem(), format.extension())?;
@@ -86,6 +107,9 @@ impl Output {
             Format::Wav => {
                 Sink::Wav(WavWriter::new(file, sample_rate).map_err(|e| write_failed(&path, &e))?)
             }
+            Format::Flac => Sink::Flac(Box::new(
+                FlacWriter::new(file, sample_rate).map_err(|e| write_failed(&path, &e))?,
+            )),
         };
         Ok(Self::new(sink, Some(path)))
     }
@@ -95,6 +119,7 @@ impl Output {
             sink,
             path,
             bytes: Vec::new(),
+            shorts: Vec::new(),
         }
     }
 
@@ -103,25 +128,33 @@ impl Output {
         self.path.as_deref()
     }
 
-    /// Writes `samples` as s16le. Returns `false` when a WAV file reached its size limit and
+    /// Writes `samples` as 16-bit. Returns `false` when a WAV file reached its size limit and
     /// takes no more.
     pub fn write(&mut self, samples: &[f32]) -> io::Result<bool> {
+        if let Sink::Flac(flac) = &mut self.sink {
+            self.shorts.clear();
+            self.shorts.extend(samples.iter().map(|&s| pcm::to_s16(s)));
+            flac.write(&self.shorts)?;
+            return Ok(true);
+        }
         self.bytes.clear();
         pcm::append_s16le(samples, &mut self.bytes);
         match &mut self.sink {
             Sink::Stdout(out) => out.write_all(&self.bytes).and_then(|()| out.flush())?,
             Sink::Raw(file) => file.write_all(&self.bytes)?,
             Sink::Wav(wav) => return wav.write(&self.bytes),
+            Sink::Flac(_) => unreachable!("written above"),
         }
         Ok(true)
     }
 
-    /// Flushes, and for WAV writes the final lengths into the header.
+    /// Flushes; for WAV and FLAC also writes the final lengths into the header.
     pub fn finish(&mut self) -> io::Result<()> {
         match &mut self.sink {
             Sink::Stdout(out) => out.flush(),
             Sink::Raw(file) => file.flush(),
             Sink::Wav(wav) => wav.finish(),
+            Sink::Flac(flac) => flac.finish(),
         }
     }
 
@@ -283,6 +316,9 @@ mod tests {
         assert_eq!(Format::for_path(Path::new("a.wav")), Format::Wav);
         assert_eq!(Format::for_path(Path::new("dir/A.WAV")), Format::Wav);
         assert_eq!(Format::for_path(Path::new("a.Wav")), Format::Wav);
+        assert_eq!(Format::for_path(Path::new("a.flac")), Format::Flac);
+        assert_eq!(Format::for_path(Path::new("dir/A.FLAC")), Format::Flac);
+        assert_eq!(Format::for_path(Path::new("a.flac.wav")), Format::Wav);
         assert_eq!(Format::for_path(Path::new("a.raw")), Format::Raw);
         assert_eq!(Format::for_path(Path::new("a.pcm")), Format::Raw);
         assert_eq!(Format::for_path(Path::new("a")), Format::Raw);
@@ -317,6 +353,32 @@ mod tests {
         output.finish().unwrap();
         drop(output);
         assert_eq!(fs::read(&raw).unwrap(), [0x00, 0x40, 0x00, 0xc0]);
+    }
+
+    #[test]
+    fn flac_file_decodes_to_the_written_samples() {
+        let dir = scratch_dir("flac");
+        let path = dir.join("a.flac");
+        let mut output = open(&path, false).unwrap();
+        output.write(&[0.5, -0.5, 0.0]).unwrap();
+        output.finish().unwrap();
+        drop(output);
+        let mut reader = claxon::FlacReader::open(&path).unwrap();
+        assert_eq!(reader.streaminfo().sample_rate, 16_000);
+        let samples: Vec<i32> = reader.samples().map(Result::unwrap).collect();
+        assert_eq!(samples, [16384, -16384, 0]);
+    }
+
+    #[test]
+    fn flac_above_its_rate_limit_is_refused_before_creating_the_file() {
+        let dir = scratch_dir("flac_rate");
+        let path = dir.join("a.flac");
+        let err = Output::open(&path, false, 192_000, String::new)
+            .err()
+            .unwrap();
+        assert_eq!(err.summary, "FLAC takes rates up to 96000 Hz, not 192000");
+        assert!(!path.exists());
+        assert!(Output::open(&path, false, 96_000, String::new).is_ok());
     }
 
     #[test]
