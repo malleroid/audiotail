@@ -2,6 +2,7 @@
 mod auto_stop;
 #[cfg(target_os = "macos")]
 mod capture;
+mod config;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod flac;
 #[cfg(target_os = "macos")]
@@ -24,9 +25,11 @@ mod targets;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod wav;
 
-use std::{path::PathBuf, process::ExitCode, time::Duration};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
 
 use clap::{Parser, builder::NonEmptyStringValueParser};
+
+use crate::output::Format;
 
 /// Stream the audio of selected apps to stdout as PCM.
 ///
@@ -38,13 +41,15 @@ struct Args {
     #[arg(long)]
     list: bool,
 
-    /// Bundle ID of the app to capture (the app itself, not its helpers). Repeatable.
+    /// Bundle ID of the app to capture (the app itself, not its helpers), or a short name from
+    /// the config file. Repeatable.
     ///
     /// Captures the processes whose executable is inside the app's .app bundle, or whose
-    /// bundle ID is this one or starts with it followed by a dot.
+    /// bundle ID is this one or starts with it followed by a dot. A value without a dot is a
+    /// short name, defined as [apps.<NAME>] in the config file.
     #[arg(
         long = "app",
-        value_name = "BUNDLE_ID",
+        value_name = "BUNDLE_ID|NAME",
         required_unless_present = "list",
         value_parser = NonEmptyStringValueParser::new(),
     )]
@@ -59,20 +64,20 @@ struct Args {
     )]
     poll_ms: u64,
 
-    /// Sample rate of the output, in Hz.
+    /// Sample rate of the output, in Hz [default: rate in the config file, else 16000].
     #[arg(
         long,
         value_name = "HZ",
-        default_value_t = 16_000,
-        value_parser = clap::value_parser!(u32).range(8_000..=192_000),
+        value_parser = clap::value_parser!(u32)
+            .range(i64::from(config::MIN_RATE)..=i64::from(config::MAX_RATE)),
     )]
-    rate: u32,
+    rate: Option<u32>,
 
     /// Write to this file instead of stdout; `-` is stdout.
     ///
     /// A name ending in .wav gets a WAV file, .flac a FLAC file (rates up to 96000 Hz), any
-    /// other a raw one (s16le mono, no header). An existing directory gets a WAV file named
-    /// after the app and the start time.
+    /// other a raw one (s16le mono, no header). An existing directory gets a file named after
+    /// the app and the start time, in output_format from the config file (default wav).
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
@@ -80,21 +85,33 @@ struct Args {
     #[arg(long, requires = "output")]
     force: bool,
 
-    /// Stop after this many minutes without sound; 0 never stops.
+    /// Stop after this many minutes without sound; 0 never stops [default:
+    /// stop_after_silence in the config file, else 0].
     ///
     /// Sound is a peak of -60 dBFS or more. The count starts at the first sound, so waiting
     /// for a meeting to begin does not stop the recording.
-    #[arg(long, value_name = "MINUTES", default_value_t = 0)]
-    stop_after_silence: u32,
+    #[arg(long, value_name = "MINUTES")]
+    stop_after_silence: Option<u32>,
+
+    /// Read this config file instead of the default one; `none` reads none.
+    ///
+    /// The default is $XDG_CONFIG_HOME/audiotail/config.toml, else
+    /// ~/.config/audiotail/config.toml, if it exists.
+    #[arg(long, value_name = "PATH|none")]
+    config: Option<OsString>,
 }
 
 /// What to capture and where to write it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct CaptureOptions {
     pub bundle_ids: Vec<String>,
+    /// The short name the app was given by, when a single one was.
+    pub app_label: Option<String>,
     pub poll_interval: Duration,
     pub output_rate: u32,
     pub output: Option<PathBuf>,
+    /// The format of a file named automatically.
+    pub dir_format: Format,
     pub force: bool,
     /// How long silence may last before stopping; `None` never stops.
     pub stop_after_silence: Option<Duration>,
@@ -105,14 +122,48 @@ fn main() -> ExitCode {
     if args.list {
         return list();
     }
-    capture(CaptureOptions {
-        bundle_ids: args.apps,
+    let loaded = match config::load(args.config.as_deref(), &config::Env::current()) {
+        Ok(loaded) => loaded,
+        Err(e) => return config_error(&e),
+    };
+    match capture_options(args, loaded.as_ref()) {
+        Ok(options) => capture(options),
+        Err(e) => config_error(&e),
+    }
+}
+
+fn config_error(e: &config::ConfigError) -> ExitCode {
+    let details: Vec<&str> = e.details.iter().map(String::as_str).collect();
+    log::error(&e.summary, &details);
+    ExitCode::FAILURE
+}
+
+/// The options from the command line, with the config file filling in what it leaves out.
+fn capture_options(
+    args: Args,
+    loaded: Option<&config::Loaded>,
+) -> Result<CaptureOptions, config::ConfigError> {
+    let file = loaded.map(|l| &l.config);
+    let (bundle_ids, app_label) = config::resolve_apps(&args.apps, loaded)?;
+    let stop_minutes = args
+        .stop_after_silence
+        .or(file.and_then(|f| f.stop_after_silence))
+        .unwrap_or(0);
+    Ok(CaptureOptions {
+        bundle_ids,
+        app_label,
         poll_interval: Duration::from_millis(args.poll_ms),
-        output_rate: args.rate,
+        output_rate: args
+            .rate
+            .or(file.and_then(|f| f.rate))
+            .unwrap_or(config::DEFAULT_RATE),
         output: args.output,
+        dir_format: file
+            .and_then(|f| f.output_format)
+            .map_or(Format::Wav, Format::from),
         force: args.force,
-        stop_after_silence: (args.stop_after_silence > 0)
-            .then(|| Duration::from_secs(u64::from(args.stop_after_silence) * 60)),
+        stop_after_silence: (stop_minutes > 0)
+            .then(|| Duration::from_secs(u64::from(stop_minutes) * 60)),
     })
 }
 
@@ -180,9 +231,11 @@ fn list() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::{ffi::OsString, path::PathBuf, time::Duration};
+
     use clap::{CommandFactory, Parser};
 
-    use super::{Args, escape_tsv_field};
+    use super::{Args, CaptureOptions, Format, capture_options, config, escape_tsv_field};
 
     #[test]
     fn args_definition_is_valid() {
@@ -202,7 +255,7 @@ mod tests {
                 .unwrap();
         assert_eq!(args.apps, ["com.hnc.Discord", "us.zoom"]);
         assert_eq!(args.poll_ms, 1000);
-        assert_eq!(args.rate, 16_000);
+        assert_eq!(args.rate, None);
     }
 
     #[test]
@@ -214,10 +267,10 @@ mod tests {
             Args::try_parse_from(["audiotail", "--app", "a.b"])
                 .unwrap()
                 .stop_after_silence,
-            0
+            None
         );
-        assert_eq!(parse("15").unwrap().stop_after_silence, 15);
-        assert_eq!(parse("0").unwrap().stop_after_silence, 0);
+        assert_eq!(parse("15").unwrap().stop_after_silence, Some(15));
+        assert_eq!(parse("0").unwrap().stop_after_silence, Some(0));
         assert!(parse("15m").is_err());
         assert!(parse("1.5").is_err());
         assert!(parse("-1").is_err());
@@ -229,8 +282,74 @@ mod tests {
             |rate: &str| Args::try_parse_from(["audiotail", "--app", "a.b", "--rate", rate]);
         assert!(parse("7999").is_err());
         assert!(parse("192001").is_err());
-        assert_eq!(parse("8000").unwrap().rate, 8_000);
-        assert_eq!(parse("192000").unwrap().rate, 192_000);
+        assert_eq!(parse("8000").unwrap().rate, Some(8_000));
+        assert_eq!(parse("192000").unwrap().rate, Some(192_000));
+    }
+
+    fn options(args: &[&str], config: Option<&str>) -> CaptureOptions {
+        let args = Args::try_parse_from([&["audiotail"], args].concat()).unwrap();
+        let loaded = config.map(|text| config::Loaded {
+            path: PathBuf::from("config.toml"),
+            config: toml::from_str(text).unwrap(),
+        });
+        capture_options(args, loaded.as_ref()).unwrap()
+    }
+
+    #[test]
+    fn built_in_defaults_apply_without_a_config_file() {
+        let o = options(&["--app", "a.b"], None);
+        assert_eq!(o.output_rate, 16_000);
+        assert_eq!(o.stop_after_silence, None);
+        assert_eq!(o.dir_format, Format::Wav);
+        assert_eq!(o.bundle_ids, ["a.b"]);
+        assert_eq!(o.app_label, None);
+    }
+
+    #[test]
+    fn config_file_overrides_the_built_in_defaults() {
+        let file = "rate = 48000\nstop_after_silence = 15\noutput_format = \"flac\"\n";
+        let o = options(&["--app", "a.b"], Some(file));
+        assert_eq!(o.output_rate, 48_000);
+        assert_eq!(o.stop_after_silence, Some(Duration::from_secs(15 * 60)));
+        assert_eq!(o.dir_format, Format::Flac);
+    }
+
+    #[test]
+    fn command_line_overrides_the_config_file() {
+        let file = "rate = 48000\nstop_after_silence = 15\n";
+        let o = options(
+            &[
+                "--app",
+                "a.b",
+                "--rate",
+                "8000",
+                "--stop-after-silence",
+                "0",
+            ],
+            Some(file),
+        );
+        assert_eq!(o.output_rate, 8_000);
+        // 0 on the command line turns off a limit set in the file.
+        assert_eq!(o.stop_after_silence, None);
+    }
+
+    #[test]
+    fn short_name_is_resolved_and_names_the_files() {
+        let file = "[apps.meet]\nmacos = [\"com.google.Chrome\"]\n";
+        let o = options(&["--app", "meet"], Some(file));
+        assert_eq!(o.bundle_ids, ["com.google.Chrome"]);
+        assert_eq!(o.app_label.as_deref(), Some("meet"));
+    }
+
+    #[test]
+    fn config_takes_a_path_or_none() {
+        let parse = |value: &str| {
+            Args::try_parse_from(["audiotail", "--app", "a.b", "--config", value])
+                .unwrap()
+                .config
+        };
+        assert_eq!(parse("none"), Some(OsString::from("none")));
+        assert_eq!(parse("my.toml"), Some(OsString::from("my.toml")));
     }
 
     #[test]

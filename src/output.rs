@@ -71,21 +71,25 @@ impl Output {
     }
 
     /// Opens `path` for writing at `sample_rate`. `-` is stdout. An existing directory gets a
-    /// file named `<auto_stem>.wav` (or `<auto_stem>-2.wav`, ... when that exists). An existing
-    /// file is an error unless `force` is set.
+    /// file in `dir_format` named `<auto_stem>.<ext>` (or `<auto_stem>-2.<ext>`, ... when that
+    /// exists). An existing file is an error unless `force` is set.
     pub fn open(
         path: &Path,
         force: bool,
         sample_rate: u32,
+        dir_format: Format,
         auto_stem: impl FnOnce() -> String,
     ) -> Result<Self, OpenError> {
         if path.as_os_str() == "-" {
             return Ok(Self::stdout());
         }
-        if !path.is_dir()
-            && Format::for_path(path) == Format::Flac
-            && sample_rate > flac::MAX_SAMPLE_RATE
-        {
+        let is_dir = path.is_dir();
+        let format = if is_dir {
+            dir_format
+        } else {
+            Format::for_path(path)
+        };
+        if format == Format::Flac && sample_rate > flac::MAX_SAMPLE_RATE {
             return Err(OpenError {
                 summary: format!(
                     "FLAC takes rates up to {} Hz, not {sample_rate}",
@@ -94,13 +98,10 @@ impl Output {
                 hint: Some("Lower --rate, or save as .wav.".to_string()),
             });
         }
-        let (file, path, format) = if path.is_dir() {
-            let format = Format::Wav;
-            let (file, path) = create_unique(path, &auto_stem(), format.extension())?;
-            (file, path, format)
+        let (file, path) = if is_dir {
+            create_unique(path, &auto_stem(), format.extension())?
         } else {
-            let file = create(path, force)?;
-            (file, path.to_path_buf(), Format::for_path(path))
+            (create(path, force)?, path.to_path_buf())
         };
         let sink = match format {
             Format::Raw => Sink::Raw(file),
@@ -308,7 +309,9 @@ mod tests {
     }
 
     fn open(path: &Path, force: bool) -> Result<Output, OpenError> {
-        Output::open(path, force, 16_000, || "chrome-2026-12-13_1624".to_string())
+        Output::open(path, force, 16_000, Format::Wav, || {
+            "chrome-2026-12-13_1624".to_string()
+        })
     }
 
     #[test]
@@ -373,12 +376,12 @@ mod tests {
     fn flac_above_its_rate_limit_is_refused_before_creating_the_file() {
         let dir = scratch_dir("flac_rate");
         let path = dir.join("a.flac");
-        let err = Output::open(&path, false, 192_000, String::new)
+        let err = Output::open(&path, false, 192_000, Format::Wav, String::new)
             .err()
             .unwrap();
         assert_eq!(err.summary, "FLAC takes rates up to 96000 Hz, not 192000");
         assert!(!path.exists());
-        assert!(Output::open(&path, false, 96_000, String::new).is_ok());
+        assert!(Output::open(&path, false, 96_000, Format::Wav, String::new).is_ok());
     }
 
     #[test]
@@ -422,6 +425,26 @@ mod tests {
         drop(output);
         let bytes = fs::read(dir.join("chrome-2026-12-13_1624.wav")).unwrap();
         assert_eq!(bytes, crate::wav::header(16_000, 0));
+    }
+
+    #[test]
+    fn directory_gets_a_flac_name_when_asked_for() {
+        let dir = scratch_dir("auto_name_flac");
+        let output =
+            Output::open(&dir, false, 16_000, Format::Flac, || "meet".to_string()).unwrap();
+        assert_eq!(output.path(), Some(dir.join("meet.flac").as_path()));
+        drop(output);
+        assert!(
+            fs::read(dir.join("meet.flac"))
+                .unwrap()
+                .starts_with(b"fLaC")
+        );
+
+        // The FLAC rate limit applies to automatic names too.
+        let err = Output::open(&dir, false, 192_000, Format::Flac, String::new)
+            .err()
+            .unwrap();
+        assert_eq!(err.summary, "FLAC takes rates up to 96000 Hz, not 192000");
     }
 
     #[test]
