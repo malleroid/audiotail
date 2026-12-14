@@ -49,9 +49,13 @@ struct WatchedApp {
 pub fn run(options: CaptureOptions) -> ExitCode {
     let mut output = match &options.output {
         None => Output::stdout(),
-        Some(path) => match Output::open(path, options.force, options.output_rate, || {
-            auto_stem(&options.bundle_ids)
-        }) {
+        Some(path) => match Output::open(
+            path,
+            options.force,
+            options.output_rate,
+            options.dir_format,
+            || auto_stem(&options.bundle_ids, options.app_label.as_deref()),
+        ) {
             Ok(output) => output,
             Err(e) => {
                 let hint: Vec<&str> = e.hint.as_deref().into_iter().collect();
@@ -81,10 +85,12 @@ pub fn run(options: CaptureOptions) -> ExitCode {
     code
 }
 
-/// `<app>-<date>_<time>` for a file in a directory given with `-o`.
-fn auto_stem(bundle_ids: &[String]) -> String {
-    let label = match bundle_ids {
-        [bundle_id] => {
+/// `<app>-<date>_<time>` for a file in a directory given with `-o`. `<app>` is the short name
+/// the app was given by, else made from a single bundle ID, else `audiotail`.
+fn auto_stem(bundle_ids: &[String], short_name: Option<&str>) -> String {
+    let label = match (short_name, bundle_ids) {
+        (Some(name), _) => name.to_string(),
+        (None, [bundle_id]) => {
             let paths = launch_services::app_bundle_paths(bundle_id);
             output::app_label(bundle_id, paths.first().map(PathBuf::as_path))
         }
