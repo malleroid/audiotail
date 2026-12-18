@@ -13,8 +13,9 @@ use std::{
 use crate::{
     CaptureOptions,
     auto_stop::AutoStop,
-    capture::Capture,
+    capture::{self, Capture, MicPermission},
     launch_services, log,
+    mix::Mixer,
     output::{self, LocalTime, Output},
     processes::{self, AudioProcess},
     resample::Resampler,
@@ -105,8 +106,14 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
         poll_interval,
         output_rate,
         stop_after_silence,
+        mic_gain_db,
         ..
     } = options;
+    if mic_gain_db.is_some() && !check_mic_permission() {
+        return ExitCode::FAILURE;
+    }
+    let mut mixer: Option<(f64, Mixer)> = None;
+    let mut mixed = Vec::new();
     let mut auto_stop = stop_after_silence.map(AutoStop::new);
     let mut apps: Vec<WatchedApp> = bundle_ids
         .into_iter()
@@ -138,7 +145,13 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
             break;
         }
         if Instant::now() >= next_poll {
-            match sync(&mut apps, &mut capture, &mut waiting_logged, output_rate) {
+            match sync(
+                &mut apps,
+                &mut capture,
+                &mut waiting_logged,
+                output_rate,
+                mic_gain_db.is_some(),
+            ) {
                 Ok(any_playing) => playing = any_playing,
                 Err(e) => {
                     log::error(&e, &[]);
@@ -172,10 +185,7 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        if let Some(auto_stop) = &mut auto_stop {
-            auto_stop.observe(&chunk, Instant::now());
-        }
-        if silence.observe(&chunk, capture.sample_rate(), playing) {
+        if silence.observe(&chunk.app, capture.sample_rate(), playing) {
             log::warning(
                 &format!("no sound for {SILENT_SECONDS} s, though the apps are playing"),
                 &[
@@ -188,6 +198,23 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
                 ],
             );
         }
+        let signal: &[f32] = match mic_gain_db {
+            Some(gain_db) if !chunk.mic.is_empty() => {
+                // A recreated capture may come with another sample rate.
+                let rate = capture.sample_rate();
+                if mixer.as_ref().map(|(r, _)| *r) != Some(rate) {
+                    mixer = Some((rate, Mixer::new(rate, gain_db)));
+                }
+                mixed.clear();
+                let (_, m) = mixer.as_mut().expect("set just above");
+                m.mix(&chunk.app, &chunk.mic, &mut mixed);
+                &mixed
+            }
+            _ => &chunk.app,
+        };
+        if let Some(auto_stop) = &mut auto_stop {
+            auto_stop.observe(signal, Instant::now());
+        }
         // A recreated capture may come with another sample rate.
         let input_rate = tap_rate(capture);
         if resampler.as_ref().map(Resampler::input_rate) != Some(input_rate) {
@@ -197,7 +224,7 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
         resampler
             .as_mut()
             .expect("set just above")
-            .process(&chunk, &mut resampled);
+            .process(signal, &mut resampled);
         capture.recycle(chunk);
         match output.write(&resampled) {
             Ok(true) => {}
@@ -228,6 +255,7 @@ fn sync(
     capture: &mut Option<Capture>,
     waiting_logged: &mut bool,
     output_rate: u32,
+    with_mic: bool,
 ) -> Result<bool, String> {
     let targets = find_targets(apps)?;
     let objects: Vec<u32> = targets.iter().map(|p| p.object).collect();
@@ -237,7 +265,7 @@ fn sync(
         && current.processes() != objects
     {
         match current.set_processes(&objects) {
-            Ok(()) => log_targets(&targets, tap_rate(current), output_rate),
+            Ok(()) => log_targets(&targets, current, output_rate),
             Err(e) => {
                 log::warning("recreating the capture", &[&e]);
                 *capture = None;
@@ -246,9 +274,9 @@ fn sync(
     }
 
     if capture.is_none() {
-        match Capture::start(&objects) {
+        match Capture::start(&objects, with_mic) {
             Ok(started) => {
-                log_targets(&targets, tap_rate(&started), output_rate);
+                log_targets(&targets, &started, output_rate);
                 *capture = Some(started);
                 *waiting_logged = false;
             }
@@ -291,13 +319,39 @@ fn find_targets(apps: &mut [WatchedApp]) -> Result<Vec<AudioProcess>, String> {
     Ok(targets)
 }
 
-/// The tap's sample rate in whole hertz (Core Audio reports it as a float).
+/// Checks the microphone permission before recording it. Returns false, after explaining,
+/// when it was denied.
+fn check_mic_permission() -> bool {
+    match capture::mic_permission() {
+        MicPermission::Granted => true,
+        MicPermission::NotAsked => {
+            log::info(
+                "macOS may ask to allow the terminal app to use the microphone",
+                &[],
+            );
+            true
+        }
+        MicPermission::Denied => {
+            log::error(
+                "the terminal app may not use the microphone",
+                &[
+                    "Allow it under System Settings > Privacy & Security > Microphone,\n\
+                   then restart the terminal app. Or record without --mic.",
+                ],
+            );
+            false
+        }
+    }
+}
+
+/// The capture's sample rate in whole hertz (Core Audio reports it as a float).
 fn tap_rate(capture: &Capture) -> u32 {
     capture.sample_rate().round() as u32
 }
 
-fn log_targets(targets: &[AudioProcess], tap_rate: u32, output_rate: u32) {
-    let lines: Vec<String> = targets
+fn log_targets(targets: &[AudioProcess], capture: &Capture, output_rate: u32) {
+    let tap_rate = tap_rate(capture);
+    let mut lines: Vec<String> = targets
         .iter()
         .map(|p| {
             format!(
@@ -311,6 +365,9 @@ fn log_targets(targets: &[AudioProcess], tap_rate: u32, output_rate: u32) {
             )
         })
         .collect();
+    if let Some(mic) = capture.mic_name() {
+        lines.push(format!("mic        {mic}"));
+    }
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     log::info(
         &format!(

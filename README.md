@@ -19,6 +19,8 @@ rate = 16000              # default for --rate (8000 to 192000)
 stop_after_silence = 15   # default for --stop-after-silence, in minutes; 0 never stops
 output_format = "wav"     # "wav" or "flac": the format when -o is given a directory
 output_dir = "~/Recordings/audiotail"   # reserved for the interactive mode
+mic = false               # default for --mic; --no-mic turns it off
+mic_gain = 0              # default for --mic-gain, in dB (-40 to 40)
 
 # Short names for --app: `audiotail --app meet` captures both browsers.
 [apps.meet]
@@ -33,3 +35,17 @@ macos = ["com.tinyspeck.slackmacgap"]
 - Short names use lowercase letters, digits, `-` and `_`. Each one lists its bundle IDs per OS. Only `macos` is used for now, and `linux` is accepted and ignored. `audiotail --list` shows the bundle IDs of running apps.
 - When `-o` is given a directory, the file is named `<app>-<YYYY-MM-DD>_<HHMM>.<ext>`. `<app>` is the short name if one was given, otherwise the app's name.
 - Unknown keys and invalid values are errors. The message shows the file, the line and what is wrong.
+
+## Microphone
+
+`--mic` also records the default input device and mixes it into the apps' audio, so that one file holds both sides of a call at the same moment.
+
+```sh
+audiotail --app us.zoom.xos --mic -o call.wav
+```
+
+- The terminal app needs the microphone permission: System Settings > Privacy & Security > Microphone. If the permission is denied, audiotail says so and exits.
+- Use headphones. With speakers, the microphone picks up the apps' audio again, so the other side is heard twice and slightly delayed.
+- The microphone is recorded as it is, even while you are muted in the call app.
+- Both sources are added at their own level. A limiter keeps the sum below -1 dBFS, and it acts only on loud peaks. If your voice is much quieter or louder than the apps, adjust it with `--mic-gain <dB>`, for example `--mic-gain 12`.
+- The microphone is the clock of the recording: the apps' audio is resampled to the microphone's rate, so the two stay in step over long recordings. `--rate` still sets the rate of the output.

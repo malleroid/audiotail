@@ -9,6 +9,8 @@ mod flac;
 mod launch_services;
 mod log;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod mix;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod output;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod pcm;
@@ -99,6 +101,43 @@ struct Args {
     /// ~/.config/audiotail/config.toml, if it exists.
     #[arg(long, value_name = "PATH|none")]
     config: Option<OsString>,
+
+    /// Also record the default input device (the microphone), mixed into the apps' audio
+    /// [default: mic in the config file, else off].
+    ///
+    /// Needs the microphone permission for the terminal app. Use headphones: through
+    /// speakers, the microphone picks up the apps' audio again.
+    #[arg(long, overrides_with = "no_mic")]
+    mic: bool,
+
+    /// Do not record the microphone, even if the config file says so.
+    #[arg(long, overrides_with = "mic")]
+    no_mic: bool,
+
+    /// Raise (or, below 0, lower) the microphone by this many dB before mixing [default:
+    /// mic_gain in the config file, else 0].
+    #[arg(
+        long,
+        value_name = "DB",
+        allow_negative_numbers = true,
+        value_parser = parse_mic_gain,
+    )]
+    mic_gain: Option<f32>,
+}
+
+fn parse_mic_gain(value: &str) -> Result<f32, String> {
+    let gain: f32 = value
+        .parse()
+        .map_err(|_| format!("`{value}` is not a number"))?;
+    if config::MIC_GAIN_RANGE.contains(&gain) {
+        Ok(gain)
+    } else {
+        Err(format!(
+            "must be from {} to {}",
+            config::MIC_GAIN_RANGE.start(),
+            config::MIC_GAIN_RANGE.end()
+        ))
+    }
 }
 
 /// What to capture and where to write it.
@@ -115,6 +154,8 @@ pub struct CaptureOptions {
     pub force: bool,
     /// How long silence may last before stopping; `None` never stops.
     pub stop_after_silence: Option<Duration>,
+    /// The microphone's gain in dB when it is recorded; `None` leaves it out.
+    pub mic_gain_db: Option<f32>,
 }
 
 fn main() -> ExitCode {
@@ -149,6 +190,13 @@ fn capture_options(
         .stop_after_silence
         .or(file.and_then(|f| f.stop_after_silence))
         .unwrap_or(0);
+    let mic = if args.mic {
+        true
+    } else if args.no_mic {
+        false
+    } else {
+        file.and_then(|f| f.mic).unwrap_or(false)
+    };
     Ok(CaptureOptions {
         bundle_ids,
         app_label,
@@ -164,6 +212,11 @@ fn capture_options(
         force: args.force,
         stop_after_silence: (stop_minutes > 0)
             .then(|| Duration::from_secs(u64::from(stop_minutes) * 60)),
+        mic_gain_db: mic.then(|| {
+            args.mic_gain
+                .or(file.and_then(|f| f.mic_gain))
+                .unwrap_or(0.0)
+        }),
     })
 }
 
@@ -332,6 +385,61 @@ mod tests {
         assert_eq!(o.output_rate, 8_000);
         // 0 on the command line turns off a limit set in the file.
         assert_eq!(o.stop_after_silence, None);
+    }
+
+    #[test]
+    fn mic_is_off_unless_asked_for() {
+        assert_eq!(options(&["--app", "a.b"], None).mic_gain_db, None);
+        assert_eq!(
+            options(&["--app", "a.b", "--mic"], None).mic_gain_db,
+            Some(0.0)
+        );
+        assert_eq!(
+            options(&["--app", "a.b", "--mic", "--mic-gain", "-6.5"], None).mic_gain_db,
+            Some(-6.5)
+        );
+        // A gain alone does not turn the microphone on.
+        assert_eq!(
+            options(&["--app", "a.b", "--mic-gain", "6"], None).mic_gain_db,
+            None
+        );
+    }
+
+    #[test]
+    fn mic_settings_come_from_the_config_file_and_the_command_line_wins() {
+        let file = "mic = true\nmic_gain = 12\n";
+        assert_eq!(
+            options(&["--app", "a.b"], Some(file)).mic_gain_db,
+            Some(12.0)
+        );
+        assert_eq!(
+            options(&["--app", "a.b", "--mic-gain", "3"], Some(file)).mic_gain_db,
+            Some(3.0)
+        );
+        assert_eq!(
+            options(&["--app", "a.b", "--no-mic"], Some(file)).mic_gain_db,
+            None
+        );
+        // The last of --mic and --no-mic wins.
+        assert_eq!(
+            options(&["--app", "a.b", "--no-mic", "--mic"], Some(file)).mic_gain_db,
+            Some(12.0)
+        );
+        assert_eq!(
+            options(&["--app", "a.b", "--mic", "--no-mic"], None).mic_gain_db,
+            None
+        );
+    }
+
+    #[test]
+    fn mic_gain_outside_the_range_is_rejected() {
+        let parse =
+            |gain: &str| Args::try_parse_from(["audiotail", "--app", "a.b", "--mic-gain", gain]);
+        assert!(parse("40.1").is_err());
+        assert!(parse("-41").is_err());
+        assert!(parse("loud").is_err());
+        assert_eq!(parse("-40").unwrap().mic_gain, Some(-40.0));
+        assert_eq!(parse("40").unwrap().mic_gain, Some(40.0));
     }
 
     #[test]
