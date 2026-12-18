@@ -189,11 +189,12 @@ fn list() -> ExitCode {
     };
     procs.sort_by(|a, b| a.bundle_id.cmp(&b.bundle_id).then(a.pid.cmp(&b.pid)));
 
-    println!("PID\tOUTPUT\tBUNDLE_ID\tPATH");
+    println!("PID\tINPUT\tOUTPUT\tBUNDLE_ID\tPATH");
     for p in procs {
         println!(
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             p.pid.map_or_else(|| "?".to_string(), |pid| pid.to_string()),
+            if p.running_input { "yes" } else { "no" },
             if p.running_output { "yes" } else { "no" },
             if p.bundle_id.is_empty() {
                 "-".to_string()

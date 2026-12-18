@@ -13,6 +13,7 @@ pub struct AudioProcess {
     pub object: u32,
     pub pid: Option<sys::Pid>,
     pub bundle_id: String,
+    pub running_input: bool,
     pub running_output: bool,
     pub path: Option<String>,
 }
@@ -28,6 +29,7 @@ pub fn list() -> Result<Vec<AudioProcess>, String> {
                 object: p.0.0,
                 pid,
                 bundle_id: p.bundle_id().map(|s| s.to_string()).unwrap_or_default(),
+                running_input: p.is_running_input().unwrap_or(false),
                 running_output: p.is_running_output().unwrap_or(false),
                 path: pid.and_then(executable_path),
             }
