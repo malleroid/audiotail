@@ -12,8 +12,10 @@ publish = false
 clap = { version = "=4.6.10", features = ["derive"] }
 crossterm = { version = "=0.29.0", default-features = false }
 flacenc = { version = "=0.5.1", default-features = false }
+inquire = { version = "=0.9.5", default-features = false, features = ["crossterm"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse"] }
+toml_edit = { version = "=0.25.22", default-features = false, features = ["parse", "display"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cidre = { version = "=0.30.1", default-features = false, features = ["core_audio", "dispatch", "macos_14_2"] }

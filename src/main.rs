@@ -1,10 +1,14 @@
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod app_list;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod auto_stop;
 #[cfg(target_os = "macos")]
 mod capture;
 mod config;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod flac;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod interactive;
 #[cfg(target_os = "macos")]
 mod launch_services;
 mod log;
@@ -29,15 +33,22 @@ mod targets;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod wav;
 
-use std::{ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    ffi::OsString,
+    io::{self, IsTerminal},
+    path::PathBuf,
+    process::ExitCode,
+    time::Duration,
+};
 
-use clap::{Parser, builder::NonEmptyStringValueParser};
+use clap::{CommandFactory, Parser, builder::NonEmptyStringValueParser, error::ErrorKind};
 
 use crate::output::Format;
 
 /// Stream the audio of selected apps to stdout as PCM.
 ///
-/// Writes s16le mono at --rate; logs go to stderr.
+/// Writes s16le mono at --rate; logs go to stderr. Without --app, run from a terminal, asks
+/// which apps to record and where to save them.
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Args {
@@ -50,11 +61,11 @@ struct Args {
     ///
     /// Captures the processes whose executable is inside the app's .app bundle, or whose
     /// bundle ID is this one or starts with it followed by a dot. A value without a dot is a
-    /// short name, defined as [apps.<NAME>] in the config file.
+    /// short name, defined as [apps.<NAME>] in the config file. Without --app, the apps are
+    /// asked for when run from a terminal.
     #[arg(
         long = "app",
         value_name = "BUNDLE_ID|NAME",
-        required_unless_present = "list",
         value_parser = NonEmptyStringValueParser::new(),
     )]
     apps: Vec<String>,
@@ -165,10 +176,30 @@ fn main() -> ExitCode {
     if args.list {
         return list();
     }
+    if args.apps.is_empty()
+        && !interactive::should_start(
+            &args.apps,
+            io::stderr().is_terminal(),
+            std::fs::File::open("/dev/tty").is_ok(),
+        )
+    {
+        Args::command()
+            .error(
+                ErrorKind::MissingRequiredArgument,
+                "--app <BUNDLE_ID|NAME> is required when not run from a terminal",
+            )
+            .exit();
+    }
     let loaded = match config::load(args.config.as_deref(), &config::Env::current()) {
         Ok(loaded) => loaded,
         Err(e) => return config_error(&e),
     };
+    if args.apps.is_empty() {
+        return match ask(args, loaded) {
+            Ok(options) => capture(options),
+            Err(code) => code,
+        };
+    }
     match capture_options(args, loaded.as_ref()) {
         Ok(options) => capture(options),
         Err(e) => config_error(&e),
@@ -220,6 +251,17 @@ fn capture_options(
                 .unwrap_or(0.0)
         }),
     })
+}
+
+#[cfg(target_os = "macos")]
+fn ask(args: Args, loaded: Option<config::Loaded>) -> Result<CaptureOptions, ExitCode> {
+    interactive::run(args, loaded)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ask(_args: Args, _loaded: Option<config::Loaded>) -> Result<CaptureOptions, ExitCode> {
+    log::error("only macOS is supported", &[]);
+    Err(ExitCode::FAILURE)
 }
 
 #[cfg(target_os = "macos")]
@@ -299,8 +341,8 @@ mod tests {
     }
 
     #[test]
-    fn app_is_required_without_list() {
-        assert!(Args::try_parse_from(["audiotail"]).is_err());
+    fn app_may_be_left_out_for_the_interactive_mode() {
+        assert!(Args::try_parse_from(["audiotail"]).unwrap().apps.is_empty());
         assert!(Args::try_parse_from(["audiotail", "--list"]).is_ok());
     }
 

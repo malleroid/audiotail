@@ -1,4 +1,7 @@
-use std::{ffi::c_void, path::PathBuf};
+use std::{
+    ffi::c_void,
+    path::{Path, PathBuf},
+};
 
 use cidre::{arc, cf};
 
@@ -8,6 +11,18 @@ unsafe extern "C" {
         bundle_id: &cf::String,
         out_error: *mut c_void,
     ) -> Option<arc::R<cf::ArrayOf<cf::Url>>>;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFBundleCreate(allocator: *const c_void, url: &cf::Url) -> Option<arc::R<cf::Bundle>>;
+}
+
+/// The bundle ID in the Info.plist of the `.app` at `path`.
+pub fn app_bundle_id(path: &Path) -> Option<String> {
+    let url = cf::Url::with_path(path, true)?;
+    let bundle = unsafe { CFBundleCreate(std::ptr::null(), &url) }?;
+    bundle.bundle_id().map(|id| id.to_string())
 }
 
 /// The `.app` bundles that Launch Services knows for `bundle_id`.

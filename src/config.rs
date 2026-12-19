@@ -35,7 +35,6 @@ pub struct Config {
     #[serde(default, deserialize_with = "mic_gain")]
     pub mic_gain: Option<f32>,
     /// Where the interactive mode saves by default; `~` is expanded when loading.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub output_dir: Option<PathBuf>,
     /// The format of a file named automatically (`-o` given a directory).
     pub output_format: Option<OutputFormat>,
@@ -66,7 +65,7 @@ impl From<OutputFormat> for Format {
 pub struct AppName(String);
 
 impl AppName {
-    fn is_valid(name: &str) -> bool {
+    pub fn is_valid(name: &str) -> bool {
         !name.is_empty()
             && name
                 .chars()
@@ -157,6 +156,7 @@ impl ConfigError {
 }
 
 /// The environment the config file is looked up in.
+#[derive(Clone)]
 pub struct Env {
     pub xdg_config_home: Option<OsString>,
     pub home: Option<OsString>,
@@ -181,7 +181,7 @@ impl Env {
     }
 
     /// `~` and `~/...` with the home directory put in; anything else as it is.
-    fn expand_tilde(&self, path: &Path) -> PathBuf {
+    pub fn expand_tilde(&self, path: &Path) -> PathBuf {
         let Some(home) = &self.home else {
             return path.to_path_buf();
         };
@@ -287,11 +287,162 @@ fn look_up(name: &str, loaded: Option<&Loaded>) -> Result<Vec<String>, ConfigErr
     }
 }
 
+/// The short names with bundle IDs for macOS, for the interactive mode to list.
+pub fn short_names(loaded: Option<&Loaded>) -> Vec<(String, Vec<String>)> {
+    loaded
+        .into_iter()
+        .flat_map(|l| &l.config.apps)
+        .filter_map(|(name, entry)| match &entry.macos {
+            Some(ids) if !ids.is_empty() => Some((name.0.clone(), ids.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `text` with `[apps.<name>] macos = [<bundle_ids>]` added at the end, keeping everything else
+/// (comments, order, spacing) as it is.
+pub fn add_app(text: &str, name: &str, bundle_ids: &[String]) -> Result<String, String> {
+    if !AppName::is_valid(name) {
+        return Err(format!(
+            "`{name}` may only use lowercase letters, digits, `-` and `_`"
+        ));
+    }
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let apps = doc
+        .entry("apps")
+        .or_insert_with(|| {
+            let mut table = toml_edit::Table::new();
+            table.set_implicit(true);
+            toml_edit::Item::Table(table)
+        })
+        .as_table_mut()
+        .ok_or("`apps` in the config file is not a table")?;
+    if apps.contains_key(name) {
+        return Err(format!("[apps.{name}] is already in the config file"));
+    }
+    let mut entry = toml_edit::Table::new();
+    entry.insert(
+        "macos",
+        toml_edit::value(bundle_ids.iter().collect::<toml_edit::Array>()),
+    );
+    apps.insert(name, toml_edit::Item::Table(entry));
+    Ok(doc.to_string())
+}
+
+/// Adds a short name to the config file at `path`, creating the file (and its directory) if
+/// needed.
+pub fn save_app(path: &Path, name: &str, bundle_ids: &[String]) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let text = add_app(&text, name, bundle_ids)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn add_app_keeps_comments_and_order() {
+        let text = "# my settings\nrate = 48000 # wideband\n\n[apps.meet]\n# browsers\nmacos = [\"com.google.Chrome\"]\n";
+        let added = add_app(text, "slack", &["com.tinyspeck.slackmacgap".to_string()]).unwrap();
+        assert_eq!(
+            added,
+            format!("{text}\n[apps.slack]\nmacos = [\"com.tinyspeck.slackmacgap\"]\n")
+        );
+        let config = parse(&added).unwrap();
+        assert_eq!(config.rate, Some(48_000));
+        assert_eq!(config.apps.len(), 2);
+    }
+
+    #[test]
+    fn add_app_to_an_empty_or_missing_file() {
+        let ids = ["us.zoom.xos".to_string(), "com.hnc.Discord".to_string()];
+        let added = add_app("", "calls", &ids).unwrap();
+        assert_eq!(
+            added,
+            "[apps.calls]\nmacos = [\"us.zoom.xos\", \"com.hnc.Discord\"]\n"
+        );
+        let config = parse(&added).unwrap();
+        assert_eq!(
+            config.apps[&AppName("calls".to_string())].macos.as_deref(),
+            Some(&ids[..])
+        );
+
+        let added = add_app("rate = 8000\n", "zoom", &ids[..1]).unwrap();
+        assert_eq!(
+            added,
+            "rate = 8000\n\n[apps.zoom]\nmacos = [\"us.zoom.xos\"]\n"
+        );
+    }
+
+    #[test]
+    fn add_app_refuses_bad_or_taken_names() {
+        let ids = ["a.b".to_string()];
+        let text = "[apps.meet]\nmacos = [\"a.b\"]\n";
+        assert_eq!(
+            add_app(text, "meet", &ids).unwrap_err(),
+            "[apps.meet] is already in the config file"
+        );
+        assert!(
+            add_app(text, "Meet", &ids)
+                .unwrap_err()
+                .contains("lowercase")
+        );
+        assert!(
+            add_app(text, "a.b", &ids)
+                .unwrap_err()
+                .contains("lowercase")
+        );
+        assert!(add_app(text, "", &ids).is_err());
+        assert_eq!(
+            add_app("apps = 1\n", "x", &ids).unwrap_err(),
+            "`apps` in the config file is not a table"
+        );
+        assert!(add_app("rate = \n", "x", &ids).is_err());
+    }
+
+    #[test]
+    fn save_app_creates_the_file_and_its_directory() {
+        let dir = scratch_dir("save_app");
+        let path = dir.join("audiotail/config.toml");
+        save_app(&path, "slack", &["com.tinyspeck.slackmacgap".to_string()]).unwrap();
+        save_app(&path, "zoom", &["us.zoom.xos".to_string()]).unwrap();
+        let loaded = load(Some(path.as_os_str()), &env(None, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            short_names(Some(&loaded)),
+            [
+                (
+                    "slack".to_string(),
+                    vec!["com.tinyspeck.slackmacgap".to_string()]
+                ),
+                ("zoom".to_string(), vec!["us.zoom.xos".to_string()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn short_names_skip_entries_without_macos_ids() {
+        let loaded = loaded(
+            "[apps.a]\nmacos = [\"a.b\"]\n[apps.b]\nlinux = [\"b\"]\n[apps.c]\nmacos = []\n",
+        );
+        assert_eq!(
+            short_names(Some(&loaded)),
+            [("a".to_string(), vec!["a.b".to_string()])]
+        );
+        assert!(short_names(None).is_empty());
+    }
 
     fn env(xdg: Option<&str>, home: Option<&str>) -> Env {
         Env {

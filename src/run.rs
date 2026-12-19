@@ -93,7 +93,7 @@ pub fn run(options: CaptureOptions) -> ExitCode {
 
 /// `<app>-<date>_<time>` for a file in a directory given with `-o`. `<app>` is the short name
 /// the app was given by, else made from a single bundle ID, else `audiotail`.
-fn auto_stem(bundle_ids: &[String], short_name: Option<&str>) -> String {
+pub fn auto_stem(bundle_ids: &[String], short_name: Option<&str>) -> String {
     let label = match (short_name, bundle_ids) {
         (Some(name), _) => name.to_string(),
         (None, [bundle_id]) => {

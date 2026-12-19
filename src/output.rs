@@ -30,7 +30,7 @@ impl Format {
         }
     }
 
-    fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             Self::Raw => "raw",
             Self::Wav => "wav",
