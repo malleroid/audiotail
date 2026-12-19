@@ -20,6 +20,7 @@ use crate::{
     processes::{self, AudioProcess},
     resample::Resampler,
     silence::{SILENT_SECONDS, SilenceWatch},
+    status::{self, AutoStopState, Status},
     targets::App,
 };
 
@@ -28,6 +29,9 @@ const SIGTERM: c_int = 15;
 
 /// How long the main loop waits at most before checking for a stop signal.
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How often the status line is updated.
+const STATUS_INTERVAL: Duration = Duration::from_millis(250);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -75,6 +79,7 @@ pub fn run(options: CaptureOptions) -> ExitCode {
     }
 
     let code = stream(options, &mut output);
+    log::end_status();
     // Also after a failed write: the WAV header then still covers what was written.
     if let Err(e) = output.finish() {
         log::error(
@@ -88,7 +93,7 @@ pub fn run(options: CaptureOptions) -> ExitCode {
 
 /// `<app>-<date>_<time>` for a file in a directory given with `-o`. `<app>` is the short name
 /// the app was given by, else made from a single bundle ID, else `audiotail`.
-fn auto_stem(bundle_ids: &[String], short_name: Option<&str>) -> String {
+pub fn auto_stem(bundle_ids: &[String], short_name: Option<&str>) -> String {
     let label = match (short_name, bundle_ids) {
         (Some(name), _) => name.to_string(),
         (None, [bundle_id]) => {
@@ -129,8 +134,17 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
     let mut silence = SilenceWatch::default();
     let mut resampled = Vec::new();
     let mut next_poll = Instant::now();
+    let started = Instant::now();
+    let show_status = log::status_enabled();
+    let mut next_status = started;
+    let mut peak = 0.0_f32;
 
     while !STOP.load(Ordering::Relaxed) {
+        if show_status && Instant::now() >= next_status {
+            update_status(started, output, peak, auto_stop.as_ref());
+            peak = 0.0;
+            next_status = Instant::now() + STATUS_INTERVAL;
+        }
         // Checked on every turn, also while no chunk arrives (no process, or nothing plays).
         if let Some(auto_stop) = &auto_stop
             && auto_stop.should_stop(Instant::now())
@@ -173,6 +187,11 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
         let timeout = next_poll
             .saturating_duration_since(Instant::now())
             .min(STOP_CHECK_INTERVAL);
+        let timeout = if show_status {
+            timeout.min(next_status.saturating_duration_since(Instant::now()))
+        } else {
+            timeout
+        };
         let Some(capture) = &capture else {
             std::thread::sleep(timeout);
             continue;
@@ -215,6 +234,7 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
         if let Some(auto_stop) = &mut auto_stop {
             auto_stop.observe(signal, Instant::now());
         }
+        peak = signal.iter().fold(peak, |p, s| p.max(s.abs()));
         // A recreated capture may come with another sample rate.
         let input_rate = tap_rate(capture);
         if resampler.as_ref().map(Resampler::input_rate) != Some(input_rate) {
@@ -246,6 +266,23 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn update_status(started: Instant, output: &Output, peak: f32, auto_stop: Option<&AutoStop>) {
+    let now = Instant::now();
+    let status = Status {
+        elapsed: now - started,
+        bytes: output.size(),
+        peak,
+        auto_stop: match auto_stop {
+            None => AutoStopState::Off,
+            Some(a) => a
+                .remaining(now)
+                .map_or(AutoStopState::WaitingForSound, AutoStopState::In),
+        },
+    };
+    let width = crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+    log::set_status(status::line(&status, width, log::status_color()));
 }
 
 /// Re-resolves the apps and their processes, and points the tap at them. Returns whether any

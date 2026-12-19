@@ -10,6 +10,23 @@ audiotail records other apps' audio with a Core Audio process tap, which needs t
 
 Without the permission, macOS shows no prompt and no error: the tap delivers silence. audiotail warns on stderr when the captured apps are playing audio but the capture has stayed silent for a few seconds.
 
+## Interactive mode
+
+Run `audiotail` without `--app` from a terminal, and it asks what to record.
+
+1. **Apps**: the short names from the config file come first, even when the app is not running. Below them are the apps that Core Audio sees now, with helper processes listed under their app. `>` marks apps that are playing audio, and these come first. Type to filter the list, press space to select (several are fine), then Enter.
+2. **Settings**: apps, microphone (and its gain), rate, stop on silence, and output. Press Enter to start, or move to a line and press Enter to change it. Esc goes back, or quits from this screen.
+3. **Start**: if you picked an app by bundle ID, audiotail offers to save the picked apps as a short name in the config file. Comments and order in the file are kept, and the file is created if it does not exist. Then it prints the command that records the same way, so you can reuse it.
+
+The settings come from the command line first, then the config file, then these defaults:
+
+- Stop after 15 minutes without sound.
+- Output: when stdout is a terminal, a file in `output_dir` (else the current directory) named after the app and the start time, in `output_format`. The directory is created if needed. When stdout is a pipe or a redirect, the audio goes to stdout.
+
+Keys are read from the terminal (`/dev/tty`) and the questions are shown on stderr, so stdout can still be piped into another command. Without a terminal, `--app` is required as before.
+
+While recording, when stderr is a terminal, a status line shows the elapsed time, the size of the file (or the bytes written to stdout), a level meter, and the time left before stopping on silence. This works with `--app` too.
+
 ## Config file
 
 audiotail reads defaults and short names for apps from `$XDG_CONFIG_HOME/audiotail/config.toml`, or `~/.config/audiotail/config.toml` when `XDG_CONFIG_HOME` is not set. The file is optional. `--config <PATH>` reads another file, and `--config none` reads none.
@@ -18,7 +35,7 @@ audiotail reads defaults and short names for apps from `$XDG_CONFIG_HOME/audiota
 rate = 16000              # default for --rate (8000 to 192000)
 stop_after_silence = 15   # default for --stop-after-silence, in minutes; 0 never stops
 output_format = "wav"     # "wav" or "flac": the format when -o is given a directory
-output_dir = "~/Recordings/audiotail"   # reserved for the interactive mode
+output_dir = "~/Recordings/audiotail"   # where the interactive mode saves by default
 mic = false               # default for --mic; --no-mic turns it off
 mic_gain = 0              # default for --mic-gain, in dB (-40 to 40)
 
