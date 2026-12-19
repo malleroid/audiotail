@@ -53,6 +53,8 @@ pub struct Output {
     path: Option<PathBuf>,
     bytes: Vec<u8>,
     shorts: Vec<i16>,
+    /// Bytes written to stdout.
+    written: u64,
 }
 
 /// Why the output could not be opened: a summary and an optional hint.
@@ -121,6 +123,7 @@ impl Output {
             path,
             bytes: Vec::new(),
             shorts: Vec::new(),
+            written: 0,
         }
     }
 
@@ -141,7 +144,10 @@ impl Output {
         self.bytes.clear();
         pcm::append_s16le(samples, &mut self.bytes);
         match &mut self.sink {
-            Sink::Stdout(out) => out.write_all(&self.bytes).and_then(|()| out.flush())?,
+            Sink::Stdout(out) => {
+                out.write_all(&self.bytes).and_then(|()| out.flush())?;
+                self.written += self.bytes.len() as u64;
+            }
             Sink::Raw(file) => file.write_all(&self.bytes)?,
             Sink::Wav(wav) => return wav.write(&self.bytes),
             Sink::Flac(_) => unreachable!("written above"),
@@ -156,6 +162,14 @@ impl Output {
             Sink::Raw(file) => file.flush(),
             Sink::Wav(wav) => wav.finish(),
             Sink::Flac(flac) => flac.finish(),
+        }
+    }
+
+    /// The size of the file, or the bytes written to stdout.
+    pub fn size(&self) -> u64 {
+        match &self.path {
+            Some(path) => std::fs::metadata(path).map_or(0, |m| m.len()),
+            None => self.written,
         }
     }
 
@@ -334,6 +348,7 @@ mod tests {
         let output = open(Path::new("-"), false).unwrap();
         assert_eq!(output.path(), None);
         assert_eq!(output.name(), "stdout");
+        assert_eq!(output.size(), 0);
     }
 
     #[test]
@@ -345,6 +360,7 @@ mod tests {
         let mut output = open(&wav, false).unwrap();
         output.write(&samples).unwrap();
         output.finish().unwrap();
+        assert_eq!(output.size(), 48);
         drop(output);
         let bytes = fs::read(&wav).unwrap();
         assert_eq!(bytes[..44], crate::wav::header(16_000, 4));

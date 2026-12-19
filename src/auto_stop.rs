@@ -40,6 +40,14 @@ impl AutoStop {
         self.limit
     }
 
+    /// How much more silence stops the recording, or `None` before the first sound.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.last_sound.map(|last| {
+            self.limit
+                .saturating_sub(now.saturating_duration_since(last))
+        })
+    }
+
     /// Whether the silence has lasted the limit by `now`.
     pub fn should_stop(&self, now: Instant) -> bool {
         self.last_sound
@@ -97,6 +105,16 @@ mod tests {
         // The first sound starts the count.
         stop.observe(&SOUND, start + 1000 * MINUTE);
         assert!(stop.should_stop(start + 1001 * MINUTE));
+    }
+
+    #[test]
+    fn remaining_counts_down_from_the_last_sound() {
+        let start = Instant::now();
+        let mut stop = AutoStop::new(15 * MINUTE);
+        assert_eq!(stop.remaining(start), None);
+        stop.observe(&SOUND, start);
+        assert_eq!(stop.remaining(start + MINUTE), Some(14 * MINUTE));
+        assert_eq!(stop.remaining(start + 20 * MINUTE), Some(Duration::ZERO));
     }
 
     #[test]

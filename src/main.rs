@@ -23,6 +23,8 @@ mod run;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod silence;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod status;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod targets;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod wav;

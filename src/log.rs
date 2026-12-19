@@ -1,9 +1,12 @@
 //! Messages on stderr: `audiotail: [level: ]summary`, then indented detail lines. The level is
 //! colored when stderr is a terminal and `NO_COLOR` is not set.
+//!
+//! On a terminal, a status line can be kept at the bottom while recording; messages are
+//! written above it.
 
 use std::{
     io::{self, IsTerminal, Write},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock, PoisonError},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,9 +28,54 @@ pub fn error(summary: &str, details: &[&str]) {
     emit(Level::Error, summary, details);
 }
 
+/// Erases the current line and puts the cursor at its start.
+const CLEAR_LINE: &str = "\r\x1b[2K";
+
+/// The status line on display, if any. Held while writing, so that messages and updates do
+/// not interleave.
+static STATUS: Mutex<Option<String>> = Mutex::new(None);
+
 fn emit(level: Level, summary: &str, details: &[&str]) {
     let text = format(level, summary, details, use_color());
-    let _ = io::stderr().lock().write_all(text.as_bytes());
+    let status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut err = io::stderr().lock();
+    let _ = match status.as_deref() {
+        // The message goes above the status line, which is then drawn again.
+        Some(line) => write!(err, "{CLEAR_LINE}{text}{line}"),
+        None => err.write_all(text.as_bytes()),
+    };
+    let _ = err.flush();
+}
+
+/// Whether a status line can be shown: only on a terminal.
+pub fn status_enabled() -> bool {
+    io::stderr().is_terminal()
+}
+
+/// Whether the status line may use color, the same as the messages.
+pub fn status_color() -> bool {
+    use_color()
+}
+
+/// Shows `line` in place of the previous status line. Does nothing unless stderr is a terminal.
+pub fn set_status(line: String) {
+    if !status_enabled() {
+        return;
+    }
+    let mut status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut err = io::stderr().lock();
+    let _ = write!(err, "{CLEAR_LINE}{line}");
+    let _ = err.flush();
+    *status = Some(line);
+}
+
+/// Leaves the last status line on the screen and ends it, so that later output starts on a
+/// line of its own.
+pub fn end_status() {
+    let mut status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    if status.take().is_some() {
+        let _ = io::stderr().lock().write_all(b"\n");
+    }
 }
 
 fn use_color() -> bool {
