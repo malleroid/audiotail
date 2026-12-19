@@ -1,6 +1,6 @@
 [package]
 name = "audiotail"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Stream the audio of selected macOS apps to stdout as PCM"
