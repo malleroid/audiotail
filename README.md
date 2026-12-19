@@ -1,31 +1,118 @@
 # audiotail
 
-## Permission
+English | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-audiotail records other apps' audio with a Core Audio process tap, which needs the permission to record system audio. The permission belongs to the app that starts audiotail, usually your terminal app (Terminal, iTerm2, Ghostty, ...).
+Record the audio of the macOS apps you pick, and nothing else. audiotail taps the sound of Slack, Zoom, a browser or any other app with a Core Audio process tap. It writes the sound to stdout as raw PCM for another program to read, or saves it to a WAV or FLAC file. With `--mic`, your microphone goes into the same recording.
 
-1. Open System Settings > Privacy & Security > Screen & System Audio Recording
-2. Under **System Audio Recording Only**, add your terminal app with **+** (or turn it on if it is listed)
-3. Quit and reopen the terminal app
+```sh
+# Pick the apps from a list and start
+audiotail
 
-Without the permission, macOS shows no prompt and no error: the tap delivers silence. audiotail warns on stderr when the captured apps are playing audio but the capture has stayed silent for a few seconds.
+# Save a Zoom call, your voice included, and stop after 15 minutes of silence
+audiotail --app us.zoom.xos --mic --stop-after-silence 15 -o call.wav
+```
 
-## Interactive mode
+Requires macOS 14.2 (Sonoma) or later.
+
+## Install
+
+```sh
+brew install malleroid/tap/audiotail
+```
+
+Homebrew installs a prebuilt bottle on macOS 15 and later. On macOS 14, it builds audiotail from source with Rust.
+
+To build it yourself, use `cargo build --release` in a clone of this repository. The binary is `target/release/audiotail`.
+
+## Permissions
+
+macOS asks for nothing up front, so set these before the first recording. The permissions belong to the app that starts audiotail, which is usually your terminal app (Terminal, iTerm2, Ghostty, ...).
+
+**System audio** (always needed):
+
+1. Open System Settings > Privacy & Security > Screen & System Audio Recording.
+2. Under **System Audio Recording Only**, add your terminal app with **+**, or turn it on if it is listed.
+3. Quit and reopen the terminal app.
+
+Without this permission, macOS shows no prompt and no error, and the tap delivers silence. audiotail warns on stderr when the apps are playing but the capture has stayed silent for a few seconds.
+
+**Microphone** (only for `--mic`): System Settings > Privacy & Security > Microphone. If it is denied, audiotail says so and exits.
+
+## Usage
+
+### Pick apps from a list
 
 Run `audiotail` without `--app` from a terminal, and it asks what to record.
 
-1. **Apps**: the short names from the config file come first, even when the app is not running. Below them are the apps that Core Audio sees now, with helper processes listed under their app. `>` marks apps that are playing audio, and these come first. Type to filter the list, press space to select (several are fine), then Enter.
+1. **Apps**: the short names from the [config file](#config-file) come first, even when their apps are not running. Below them are the apps that Core Audio sees now, with helper processes counted as part of their app. `>` marks the apps that are playing, and these come first. Type to filter the list, press space to select (several are fine), and press Enter.
 2. **Settings**: apps, microphone (and its gain), rate, stop on silence, and output. Press Enter to start, or move to a line and press Enter to change it. Esc goes back, or quits from this screen.
-3. **Start**: if you picked an app by bundle ID, audiotail offers to save the picked apps as a short name in the config file. Comments and order in the file are kept, and the file is created if it does not exist. Then it prints the command that records the same way, so you can reuse it.
+3. **Start**: if you picked an app by bundle ID, audiotail offers to save the picked apps as a short name in the config file. Then it prints the command that records the same way, so that you can run it again later.
 
-The settings come from the command line first, then the config file, then these defaults:
+Unless the command line or the config file says otherwise, the interactive mode stops after 15 minutes of silence. When stdout is a terminal, it saves to `output_dir` (or the current directory), with a name made from the app and the start time. When stdout is a pipe or a redirect, the audio goes to stdout.
 
-- Stop after 15 minutes without sound.
-- Output: when stdout is a terminal, a file in `output_dir` (else the current directory) named after the app and the start time, in `output_format`. The directory is created if needed. When stdout is a pipe or a redirect, the audio goes to stdout.
+The keys are read from the terminal and the questions are shown on stderr, so stdout can still be piped into another command.
 
-Keys are read from the terminal (`/dev/tty`) and the questions are shown on stderr, so stdout can still be piped into another command. Without a terminal, `--app` is required as before.
+### Name the apps with `--app`
 
-While recording, when stderr is a terminal, a status line shows the elapsed time, the size of the file (or the bytes written to stdout), a level meter, and the time left before stopping on silence. This works with `--app` too.
+```sh
+audiotail --list
+```
+
+`--list` shows the processes that Core Audio knows: PID, whether each one is using the microphone (`INPUT`) or playing (`OUTPUT`), its bundle ID and its path. Find the app you want and pass the bundle ID of the app itself to `--app`:
+
+```sh
+audiotail --app com.tinyspeck.slackmacgap -o huddle.wav
+```
+
+- audiotail also records the app's helpers: the processes inside the app's `.app` bundle, and those whose bundle ID starts with the app's bundle ID and a dot. Apps often play their sound from a helper.
+- `--app` can be given more than once. The apps are mixed into one stream.
+- Apps that start or quit during the recording are picked up, checked every `--poll-ms` (default 1000 ms).
+- A value without a dot is a short name from the config file, such as `--app meet`.
+
+Some bundle IDs:
+
+| App | `--app` |
+| --- | --- |
+| Slack | `com.tinyspeck.slackmacgap` |
+| Zoom | `us.zoom.xos` |
+| Discord | `com.hnc.Discord` |
+| Google Chrome | `com.google.Chrome` |
+
+### Output
+
+By default, audiotail writes raw PCM to stdout: signed 16-bit little-endian, mono, at 16000 Hz. Logs and the status line go to stderr. When the reader closes the pipe, audiotail exits.
+
+- `--rate <HZ>` sets the sample rate (8000 to 192000).
+- `-o <FILE>` writes to a file instead. `.wav` gives a WAV file, `.flac` a FLAC file (rates up to 96000 Hz), and any other name the raw PCM. `-o -` is stdout.
+- `-o <DIR>`, an existing directory, gets a file named `<app>-<YYYY-MM-DD>_<HHMM>.<ext>`, in `output_format` from the config file (WAV unless it says otherwise).
+- audiotail does not overwrite a file that exists unless `--force` is given.
+
+While recording, when stderr is a terminal, a status line shows the elapsed time, the size written, a level meter, and the time left before stopping on silence.
+
+```
+REC 12:34  3.2 MB  [#######---]  stops after 14:05 more silence
+```
+
+Ctrl-C stops the recording and finishes the file.
+
+The recording can be passed on to other tools, for example a speech recognizer such as [whisper.cpp](https://github.com/ggml-org/whisper.cpp) or [speech.cpp](https://github.com/nyosegawa/speech-cpp) to transcribe it.
+
+### Stop on silence
+
+`--stop-after-silence <MINUTES>` stops after that many minutes without sound, so that a recording does not run on after the meeting ends. Sound is a peak of -60 dBFS or more. The count starts at the first sound, so waiting for a meeting to begin does not stop it. `0` never stops, and is the default outside the interactive mode.
+
+### Record your microphone too
+
+`--mic` also records the default input device and mixes it into the apps' audio, so that one recording holds both sides of a call.
+
+```sh
+audiotail --app us.zoom.xos --mic -o call.wav
+```
+
+- Use headphones. With speakers, the microphone picks up the apps' audio again, and the other side is heard twice, slightly delayed.
+- The microphone is recorded as it is, including while you are muted in the call app.
+- Both sources keep their own level. A limiter keeps the sum below -1 dBFS and acts only on loud peaks. If your voice is much quieter or louder than the apps, adjust it with `--mic-gain <DB>`, for example `--mic-gain 12`.
+- The microphone is the clock of the recording: the apps' audio is resampled to follow it, so that the two stay in step over long recordings.
 
 ## Config file
 
@@ -39,30 +126,27 @@ output_dir = "~/Recordings/audiotail"   # where the interactive mode saves by de
 mic = false               # default for --mic; --no-mic turns it off
 mic_gain = 0              # default for --mic-gain, in dB (-40 to 40)
 
-# Short names for --app: `audiotail --app meet` captures both browsers.
+# Short names for --app: `audiotail --app meet` records both browsers.
 [apps.meet]
-macos = ["com.google.Chrome", "com.vivaldi.Vivaldi"]
+macos = ["com.google.Chrome", "org.mozilla.firefox"]
 
 [apps.slack]
 macos = ["com.tinyspeck.slackmacgap"]
 ```
 
 - Options on the command line win over the file, and the file wins over the built-in defaults. For example, `--stop-after-silence 0` turns off a limit set in the file.
-- `--app` takes a bundle ID or a short name. A value with a dot is a bundle ID. A value without one is looked up under `[apps.<name>]`.
-- Short names use lowercase letters, digits, `-` and `_`. Each one lists its bundle IDs per OS. Only `macos` is used for now, and `linux` is accepted and ignored. `audiotail --list` shows the bundle IDs of running apps.
-- When `-o` is given a directory, the file is named `<app>-<YYYY-MM-DD>_<HHMM>.<ext>`. `<app>` is the short name if one was given, otherwise the app's name.
+- Short names use lowercase letters, digits, `-` and `_`. Each one lists its bundle IDs per OS. Only `macos` is used for now, and `linux` is accepted and ignored.
+- When the interactive mode saves a short name, it keeps the comments and the order in the file, and creates the file if it does not exist.
 - Unknown keys and invalid values are errors. The message shows the file, the line and what is wrong.
 
-## Microphone
+## Known limitations
 
-`--mic` also records the default input device and mixes it into the apps' audio, so that one file holds both sides of a call at the same moment.
+- **A browser records all its tabs.** A process tap picks processes, not tabs, and Chromium-based browsers play every tab's sound from one helper. A call in a browser comes with the sound of the other tabs, such as a video. Mute or close them, or take the call in the desktop app.
+- **Safari cannot be recorded.** Safari's sound comes from a system WebKit process outside Safari.app, which other apps may share.
+- **Two meetings in the same app cannot be told apart**, such as two calls in two tabs of one browser.
+- **`--mic` records while you are muted.** audiotail has no way to read the mute state of the call app, so your voice is recorded even when the others do not hear it.
+- **`--mic` with speakers records an echo.** The microphone hears the apps' audio from the speakers, and the recording has the other side twice. Use headphones.
 
-```sh
-audiotail --app us.zoom.xos --mic -o call.wav
-```
+## License
 
-- The terminal app needs the microphone permission: System Settings > Privacy & Security > Microphone. If the permission is denied, audiotail says so and exits.
-- Use headphones. With speakers, the microphone picks up the apps' audio again, so the other side is heard twice and slightly delayed.
-- The microphone is recorded as it is, even while you are muted in the call app.
-- Both sources are added at their own level. A limiter keeps the sum below -1 dBFS, and it acts only on loud peaks. If your voice is much quieter or louder than the apps, adjust it with `--mic-gain <dB>`, for example `--mic-gain 12`.
-- The microphone is the clock of the recording: the apps' audio is resampled to the microphone's rate, so the two stay in step over long recordings. `--rate` still sets the rate of the output.
+[MIT](LICENSE)
