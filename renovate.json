@@ -20,9 +20,10 @@
   ],
   "packageRules": [
     {
-      "description": "Update the toolchain and rust-version in one PR",
+      "description": "Update the toolchain and rust-version in one PR, a week after the release so that Homebrew's rust can catch up",
       "matchDepNames": ["rust"],
-      "groupName": "rust"
+      "groupName": "rust",
+      "minimumReleaseAge": "7 days"
     }
   ]
 }
