@@ -18,8 +18,10 @@ use crate::output::Format;
 pub const MIN_RATE: u32 = 8_000;
 pub const MAX_RATE: u32 = 192_000;
 pub const DEFAULT_RATE: u32 = 16_000;
+/// The range of `--mic-gain`, in dB.
+pub const MIC_GAIN_RANGE: std::ops::RangeInclusive<f32> = -40.0..=40.0;
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Default for `--rate`.
@@ -27,6 +29,11 @@ pub struct Config {
     pub rate: Option<u32>,
     /// Default for `--stop-after-silence`, in minutes.
     pub stop_after_silence: Option<u32>,
+    /// Default for `--mic` / `--no-mic`.
+    pub mic: Option<bool>,
+    /// Default for `--mic-gain`, in dB.
+    #[serde(default, deserialize_with = "mic_gain")]
+    pub mic_gain: Option<f32>,
     /// Where the interactive mode saves by default; `~` is expanded when loading.
     #[cfg_attr(not(test), allow(dead_code))]
     pub output_dir: Option<PathBuf>,
@@ -90,6 +97,19 @@ pub struct AppEntry {
     #[serde(default)]
     #[allow(dead_code)]
     pub linux: Option<Vec<String>>,
+}
+
+fn mic_gain<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f32>, D::Error> {
+    let gain = f32::deserialize(deserializer)?;
+    if MIC_GAIN_RANGE.contains(&gain) {
+        Ok(Some(gain))
+    } else {
+        Err(de::Error::custom(format!(
+            "mic_gain must be from {} to {} dB, not {gain}",
+            MIC_GAIN_RANGE.start(),
+            MIC_GAIN_RANGE.end()
+        )))
+    }
 }
 
 fn rate<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
@@ -346,6 +366,18 @@ mod tests {
                 "unknown variant `mp3`, expected `wav` or `flac`",
             ),
             ("rat = 16000", "unknown field `rat`"),
+            (
+                "mic_gain = 41",
+                "mic_gain must be from -40 to 40 dB, not 41",
+            ),
+            (
+                "mic_gain = -40.5",
+                "mic_gain must be from -40 to 40 dB, not -40.5",
+            ),
+            (
+                "mic = \"yes\"",
+                "invalid type: string \"yes\", expected a boolean",
+            ),
             (
                 "[apps.Slack]\nmacos = [\"a.b\"]",
                 "app name `Slack` may only use",
