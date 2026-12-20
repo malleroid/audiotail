@@ -4,7 +4,11 @@ mod app_list;
 mod auto_stop;
 #[cfg(target_os = "macos")]
 mod capture;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod clock;
 mod config;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod events;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod flac;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -32,6 +36,8 @@ mod status;
 mod stdout_queue;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod targets;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod timeline;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod tracks;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -138,6 +144,15 @@ struct Args {
     #[arg(long, value_name = "MINUTES")]
     stop_after_silence: Option<u32>,
 
+    /// Write what happens while recording to this file as JSON Lines, such as when the first
+    /// sample was captured.
+    ///
+    /// Appends to the file, creating it if needed; a FIFO or /dev/fd/<N> works too (for
+    /// example `--events /dev/fd/3 3> >(command)` in bash or zsh). See the README for the
+    /// events.
+    #[arg(long, value_name = "PATH")]
+    events: Option<PathBuf>,
+
     /// Read this config file instead of the default one; `none` reads none.
     ///
     /// The default is $XDG_CONFIG_HOME/audiotail/config.toml, else
@@ -202,6 +217,8 @@ pub struct CaptureOptions {
     pub stop_after_silence: Option<Duration>,
     /// The microphone's gain in dB when it is recorded; `None` leaves it out.
     pub mic_gain_db: Option<f32>,
+    /// `--events`.
+    pub events: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -313,6 +330,7 @@ fn capture_options(
             .tee_rate
             .or(file.and_then(|f| f.tee_rate))
             .unwrap_or(output_rate),
+        events: args.events,
         output: args.output,
         dir_format: file
             .and_then(|f| f.output_format)

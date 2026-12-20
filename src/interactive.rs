@@ -46,6 +46,8 @@ pub struct Settings {
     pub tee: Option<PathBuf>,
     /// `--tee-rate`; `None` follows `rate`.
     pub tee_rate: Option<u32>,
+    /// `--events`, taken from the command line as it is.
+    pub events: Option<PathBuf>,
 }
 
 impl Settings {
@@ -97,6 +99,7 @@ impl Settings {
                 .map_or(Format::Wav, Format::from),
             tee,
             tee_rate: args.tee_rate.or(file.and_then(|f| f.tee_rate)),
+            events: args.events.clone(),
         }
     }
 
@@ -130,6 +133,7 @@ impl Settings {
             stop_after_silence: (self.stop_minutes > 0)
                 .then(|| Duration::from_secs(u64::from(self.stop_minutes) * 60)),
             mic_gain_db: self.mic.then_some(self.mic_gain),
+            events: self.events,
         }
     }
 }
@@ -173,6 +177,27 @@ pub fn parse_destination(
     Ok(Destination::File(path))
 }
 
+/// Reads what was typed for the file of `--tee`: like [`parse_destination`], but `-` is
+/// refused (stdout gets the audio already), and nothing typed means no file.
+pub fn parse_tee(
+    input: &str,
+    force: bool,
+    env: &config::Env,
+    cwd: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    if input == "-" {
+        return Err("stdout gets the audio already; type a file or a directory.".to_string());
+    }
+    match parse_destination(input, true, force, env, cwd)? {
+        Destination::Directory(path) | Destination::File(path) => Ok(Some(path)),
+        Destination::Stdout => unreachable!("- is handled above"),
+    }
+}
+
 /// The command that records the same way, for the next time.
 pub fn command_line(
     apps: &[String],
@@ -203,6 +228,10 @@ pub fn command_line(
     if poll_ms != 1000 {
         words.push("--poll-ms".to_string());
         words.push(poll_ms.to_string());
+    }
+    if let Some(events) = &settings.events {
+        words.push("--events".to_string());
+        words.push(events.display().to_string());
     }
     match &settings.destination {
         Destination::Stdout => match settings.active_tee() {
@@ -272,7 +301,7 @@ mod ui {
         validator::Validation,
     };
 
-    use super::{Destination, Settings, command_line, parse_destination};
+    use super::{Destination, Settings, command_line, parse_destination, parse_tee};
     use crate::{
         Args, CaptureOptions,
         app_list::{self, Choice, SeenProcess},
@@ -346,8 +375,12 @@ mod ui {
         let mut selected = pick_apps(&choices, &[])?;
         loop {
             let picked: Vec<&Choice> = selected.iter().map(|&i| &choices[i]).collect();
-            match confirm(&picked, &settings)? {
+            // A program reads stdout: it expects the audio there, at the rate it was started
+            // with, so neither can be changed here.
+            let piped = !stdout_is_terminal;
+            match confirm(&picked, &settings, piped)? {
                 Item::Start => break,
+                Item::Fixed => {}
                 Item::Apps => {
                     if let Some(again) = optional(pick_apps(&choices, &selected))? {
                         selected = again;
@@ -409,6 +442,59 @@ mod ui {
                             .prompt(),
                     )? {
                         settings.stop_minutes = minutes;
+                    }
+                }
+                Item::Tee => {
+                    let shown = settings
+                        .tee
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    let force = settings.force;
+                    let (env_in, cwd_in) = (env.clone(), cwd.clone());
+                    let answer = optional(
+                        Text::new("Also save to:")
+                            .with_initial_value(&shown)
+                            .with_help_message(
+                                "a file (.wav, .flac, else raw) or a directory for an automatic \
+                                 name; empty for none",
+                            )
+                            .with_validator(move |input: &str| {
+                                Ok(match parse_tee(input, force, &env_in, &cwd_in) {
+                                    Ok(_) => Validation::Valid,
+                                    Err(e) => Validation::Invalid(e.into()),
+                                })
+                            })
+                            .prompt(),
+                    )?;
+                    if let Some(answer) = answer.filter(|a| a.trim() != shown) {
+                        settings.tee =
+                            parse_tee(&answer, force, &env, &cwd).map_err(Stop::Failed)?;
+                    }
+                }
+                Item::TeeRate => {
+                    if let Some(rate) = optional(
+                        CustomType::<u32>::new("Sample rate of the file in Hz:")
+                            .with_default(settings.tee_rate.unwrap_or(settings.rate))
+                            .with_help_message("48000 to keep the full quality")
+                            .with_error_message("Type a whole number, such as 48000.")
+                            .with_validator(|rate: &u32| {
+                                Ok(if (config::MIN_RATE..=config::MAX_RATE).contains(rate) {
+                                    Validation::Valid
+                                } else {
+                                    Validation::Invalid(
+                                        format!(
+                                            "From {} to {}.",
+                                            config::MIN_RATE,
+                                            config::MAX_RATE
+                                        )
+                                        .into(),
+                                    )
+                                })
+                            })
+                            .prompt(),
+                    )? {
+                        settings.tee_rate = Some(rate);
                     }
                 }
                 Item::Output => {
@@ -539,6 +625,10 @@ mod ui {
         Rate,
         Stop,
         Output,
+        Tee,
+        TeeRate,
+        /// Shown, but not to be changed here.
+        Fixed,
     }
 
     struct Line(Item, String);
@@ -549,7 +639,7 @@ mod ui {
         }
     }
 
-    fn confirm(picked: &[&Choice], settings: &Settings) -> Result<Item, Stop> {
+    fn confirm(picked: &[&Choice], settings: &Settings, piped: bool) -> Result<Item, Stop> {
         let names: Vec<&str> = picked.iter().map(|c| c.name.as_str()).collect();
         let mut lines = vec![
             Line(Item::Start, "Start recording".to_string()),
@@ -565,7 +655,14 @@ mod ui {
                 format!("mic gain  {:+} dB", settings.mic_gain),
             ));
         }
-        lines.push(Line(Item::Rate, format!("rate      {} Hz", settings.rate)));
+        lines.push(if piped {
+            Line(
+                Item::Fixed,
+                format!("rate      {} Hz (fixed: set with --rate)", settings.rate),
+            )
+        } else {
+            Line(Item::Rate, format!("rate      {} Hz", settings.rate))
+        });
         lines.push(Line(
             Item::Stop,
             if settings.stop_minutes == 0 {
@@ -577,10 +674,38 @@ mod ui {
                 )
             },
         ));
-        lines.push(Line(
-            Item::Output,
-            format!("output    {}", destination_text(settings, picked)),
-        ));
+        let output = format!("output    {}", destination_text(settings, picked));
+        lines.push(if piped {
+            Line(Item::Fixed, format!("{output} (fixed: stdout is a pipe)"))
+        } else {
+            Line(Item::Output, output)
+        });
+        if settings.destination == Destination::Stdout {
+            lines.push(Line(
+                Item::Tee,
+                match &settings.tee {
+                    None => "tee       none".to_string(),
+                    Some(path) => format!(
+                        "tee       {}{}",
+                        file_text(path, settings, picked),
+                        if settings.mic {
+                            " (apps left, mic right)"
+                        } else {
+                            ""
+                        }
+                    ),
+                },
+            ));
+            if settings.tee.is_some() {
+                lines.push(Line(
+                    Item::TeeRate,
+                    format!(
+                        "tee rate  {} Hz",
+                        settings.tee_rate.unwrap_or(settings.rate)
+                    ),
+                ));
+            }
+        }
         // The mic line toggles on Enter: show the value it is turned to, not the old one.
         let toggled = format!("mic       {}", if settings.mic { "off" } else { "on" });
         let formatter = move |line: ListOption<&Line>| match line.value.0 {
@@ -589,7 +714,7 @@ mod ui {
         };
         let line = Select::new("Ready:", lines)
             .with_help_message("enter to start; move to a line and press enter to change it")
-            .with_page_size(10)
+            .with_page_size(12)
             .without_filtering()
             .with_formatter(&formatter)
             .prompt()?;
@@ -601,18 +726,29 @@ mod ui {
         match &settings.destination {
             Destination::Stdout => "-".to_string(),
             Destination::File(path) => path.display().to_string(),
-            Destination::Directory(dir) => {
-                let ids: Vec<String> = picked.iter().flat_map(|c| c.bundle_ids.clone()).collect();
-                let label = match picked {
-                    [choice] if choice.short_name => Some(choice.name.as_str()),
-                    _ => None,
-                };
-                let stem = run::auto_stem(&ids, label);
-                dir.join(format!("{stem}.{}", settings.dir_format.extension()))
-                    .display()
-                    .to_string()
-            }
+            Destination::Directory(dir) => auto_name(dir, settings, picked),
         }
+    }
+
+    /// A file as shown: a directory with the automatic name as it would be now.
+    fn file_text(path: &std::path::Path, settings: &Settings, picked: &[&Choice]) -> String {
+        if path.is_dir() {
+            auto_name(path, settings, picked)
+        } else {
+            path.display().to_string()
+        }
+    }
+
+    fn auto_name(dir: &std::path::Path, settings: &Settings, picked: &[&Choice]) -> String {
+        let ids: Vec<String> = picked.iter().flat_map(|c| c.bundle_ids.clone()).collect();
+        let label = match picked {
+            [choice] if choice.short_name => Some(choice.name.as_str()),
+            _ => None,
+        };
+        let stem = run::auto_stem(&ids, label);
+        dir.join(format!("{stem}.{}", settings.dir_format.extension()))
+            .display()
+            .to_string()
     }
 
     /// Offers to save the apps under a short name. Returns the name when saved.
@@ -861,6 +997,27 @@ mod tests {
     }
 
     #[test]
+    fn tee_input_is_checked() {
+        let dir = scratch_dir("tee");
+        fs::create_dir_all(dir.join("rec")).unwrap();
+        fs::write(dir.join("taken.flac"), b"").unwrap();
+        let home = env(dir.to_str().unwrap());
+        let parse = |input: &str, force: bool| parse_tee(input, force, &home, &dir);
+
+        assert_eq!(parse("", false), Ok(None));
+        assert_eq!(parse("  ", false), Ok(None));
+        assert!(parse("-", false).unwrap_err().contains("stdout"));
+        assert_eq!(parse("rec", false), Ok(Some(dir.join("rec"))));
+        assert_eq!(
+            parse("~/rec/a.flac", false),
+            Ok(Some(dir.join("rec/a.flac")))
+        );
+        assert!(parse("missing/a.flac", false).is_err());
+        assert!(parse("taken.flac", false).is_err());
+        assert_eq!(parse("taken.flac", true), Ok(Some(dir.join("taken.flac"))));
+    }
+
+    #[test]
     fn command_line_repeats_every_setting() {
         let mut s = Settings::resolve(&args(&[]), None, true, Path::new("/rec"));
         assert_eq!(
@@ -947,6 +1104,7 @@ mod tests {
 
         s.tee = Some(PathBuf::from("/rec/talk.flac"));
         s.tee_rate = Some(44_100);
+        s.events = Some(PathBuf::from("/dev/fd/3"));
         let line = command_line(&["a.b".to_string()], &s, None, 1000);
         let words: Vec<&str> = line.split(' ').collect();
         let parsed = Args::try_parse_from(words).unwrap();

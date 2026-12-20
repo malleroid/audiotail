@@ -1,8 +1,14 @@
 //! FLAC (16-bit, mono or stereo) encoded frame by frame as the audio arrives. Like the WAV header, the
 //! STREAMINFO block is rewritten every few seconds and at the end, so a file cut off by a
 //! crash or `kill -9` still plays up to the last complete frame.
+//!
+//! A VORBIS_COMMENT block after STREAMINFO names the software and, once the first sample
+//! arrives, the start time (`DATE=`, RFC 3339 in local time). Room for the start time is
+//! reserved at the start, so the metadata never changes size.
 
 use std::io::{self, Seek, SeekFrom, Write};
+
+use crate::clock::RFC3339_LEN;
 
 use flacenc::{
     bitsink::MemSink,
@@ -18,6 +24,12 @@ pub const MAX_SAMPLE_RATE: u32 = 96_000;
 /// Where STREAMINFO starts: after `fLaC` and the 4-byte metadata block header.
 const STREAM_INFO_OFFSET: u64 = 8;
 const STREAM_INFO_LEN: u8 = 34;
+const VENDOR: &str = concat!("audiotail ", env!("CARGO_PKG_VERSION"));
+const DATE_KEY: &str = "DATE=";
+/// Where the start time goes: after STREAMINFO, the VORBIS_COMMENT block's header, the vendor
+/// string with its length, the comment count, the comment's length and `DATE=`.
+const DATE_OFFSET: u64 =
+    STREAM_INFO_OFFSET + STREAM_INFO_LEN as u64 + 4 + 4 + VENDOR.len() as u64 + 4 + 4 + 5;
 /// How much audio, in seconds, may be written before STREAMINFO is rewritten.
 const HEADER_UPDATE_SECONDS: usize = 2;
 
@@ -42,6 +54,25 @@ pub struct FlacWriter<W> {
     /// Samples per channel written since STREAMINFO was last rewritten.
     since_header_update: usize,
     bytes: MemSink<u8>,
+}
+
+/// The last metadata block: VORBIS_COMMENT with the vendor string and a `DATE=` comment whose
+/// value is blank until [`FlacWriter::set_started`].
+fn vorbis_comment() -> Vec<u8> {
+    let comment_len = DATE_KEY.len() + RFC3339_LEN;
+    let mut body = Vec::new();
+    // Vorbis comment lengths are little-endian, unlike the rest of FLAC.
+    body.extend_from_slice(&(VENDOR.len() as u32).to_le_bytes());
+    body.extend_from_slice(VENDOR.as_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&(comment_len as u32).to_le_bytes());
+    body.extend_from_slice(DATE_KEY.as_bytes());
+    body.resize(body.len() + RFC3339_LEN, b' ');
+    let len = body.len() as u32;
+    // The last-block flag, type 4 (VORBIS_COMMENT), and a 24-bit big-endian length.
+    let mut block = vec![0x84, (len >> 16) as u8, (len >> 8) as u8, len as u8];
+    block.extend(body);
+    block
 }
 
 fn encode_error(e: impl std::fmt::Display) -> io::Error {
@@ -77,10 +108,11 @@ impl<W: Write + Seek> FlacWriter<W> {
             bytes: MemSink::new(),
         };
         writer.inner.write_all(b"fLaC")?;
-        // The only metadata block (last-block flag set), of type STREAMINFO.
-        writer.inner.write_all(&[0x80, 0, 0, STREAM_INFO_LEN])?;
+        // STREAMINFO, not the last block.
+        writer.inner.write_all(&[0, 0, 0, STREAM_INFO_LEN])?;
         let info = writer.stream_info(false)?;
         writer.inner.write_all(&info)?;
+        writer.inner.write_all(&vorbis_comment())?;
         Ok(writer)
     }
 
@@ -102,6 +134,16 @@ impl<W: Write + Seek> FlacWriter<W> {
         if self.since_header_update >= self.sample_rate * HEADER_UPDATE_SECONDS {
             self.update_header(false)?;
         }
+        Ok(())
+    }
+
+    /// Writes the start time (RFC 3339, [`RFC3339_LEN`] bytes) into the room kept for it.
+    pub fn set_started(&mut self, rfc3339: &str) -> io::Result<()> {
+        let mut text = rfc3339.as_bytes().to_vec();
+        text.resize(RFC3339_LEN, b' ');
+        self.inner.seek(SeekFrom::Start(DATE_OFFSET))?;
+        self.inner.write_all(&text)?;
+        self.inner.seek(SeekFrom::End(0))?;
         Ok(())
     }
 
@@ -264,6 +306,23 @@ mod tests {
             assert_eq!(info.samples, Some(samples.len() as u64));
             assert_eq!(decoded, samples, "{rate}");
         }
+    }
+
+    #[test]
+    fn the_start_time_is_a_date_comment() {
+        let mut w = FlacWriter::new(Cursor::new(Vec::new()), 16_000, 1).unwrap();
+        w.write(&signal(5000)).unwrap();
+        w.set_started("2026-01-05T09:03:07.045+09:00").unwrap();
+        w.write(&signal(100)).unwrap();
+        w.finish().unwrap();
+        let file = w.into_inner().into_inner();
+        let reader = claxon::FlacReader::new(Cursor::new(&file)).unwrap();
+        assert!(reader.vendor().unwrap().starts_with("audiotail "));
+        let tags: Vec<(&str, &str)> = reader.tags().collect();
+        assert_eq!(tags, [("DATE", "2026-01-05T09:03:07.045+09:00")]);
+        let (info, decoded) = decode(&file);
+        assert_eq!(info.samples, Some(5100));
+        assert_eq!(decoded.len(), 5100);
     }
 
     #[test]

@@ -2,13 +2,13 @@
 //! raw s16le otherwise).
 
 use std::{
-    ffi::{c_char, c_int, c_long},
     fs::{File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use crate::{
+    clock,
     flac::{self, FlacWriter},
     pcm,
     stdout_queue::{Pushed, StdoutQueue},
@@ -60,6 +60,7 @@ pub struct Output {
     written: u64,
     /// Samples skipped on a queued stdout since the last [`Output::take_skipped`].
     skipped: u64,
+    channels: u16,
 }
 
 /// Why the output could not be opened: a summary and an optional hint.
@@ -130,11 +131,14 @@ impl Output {
                     .map_err(|e| write_failed(&path, &e))?,
             )),
         };
-        Ok(Self::new(sink, Some(path)))
+        let mut output = Self::new(sink, Some(path));
+        output.channels = channels;
+        Ok(output)
     }
 
     fn new(sink: Sink, path: Option<PathBuf>) -> Self {
         Self {
+            channels: 1,
             sink,
             path,
             bytes: Vec::new(),
@@ -175,6 +179,39 @@ impl Output {
             Sink::Flac(_) => unreachable!("written above"),
         }
         Ok(true)
+    }
+
+    /// Writes `frames` frames of silence. Queued stdout takes it without counting it against
+    /// the reader's lag, so it is never skipped. Returns `false` like [`Output::write`].
+    pub fn write_silence(&mut self, frames: u64) -> io::Result<bool> {
+        if let Sink::Queued(queue) = &mut self.sink {
+            queue.push_silence(frames * pcm::BYTES_PER_SAMPLE as u64)?;
+            return Ok(true);
+        }
+        const PIECE: u64 = 4096;
+        let zeros = vec![0.0; (PIECE * u64::from(self.channels)) as usize];
+        let mut left = frames;
+        while left > 0 {
+            let n = left.min(PIECE);
+            if !self.write(&zeros[..(n * u64::from(self.channels)) as usize])? {
+                return Ok(false);
+            }
+            left -= n;
+        }
+        Ok(true)
+    }
+
+    /// Records when the first sample was captured (RFC 3339) in a WAV or FLAC file.
+    pub fn set_started(&mut self, rfc3339: &str) -> io::Result<()> {
+        match &mut self.sink {
+            Sink::Wav(wav) => wav.set_started(rfc3339),
+            Sink::Flac(flac) => flac.set_started(rfc3339),
+            Sink::Stdout(_) | Sink::Queued(_) | Sink::Raw(_) => Ok(()),
+        }
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
     }
 
     /// Flushes; for WAV and FLAC also writes the final lengths into the header.
@@ -293,36 +330,16 @@ pub struct LocalTime {
 
 impl LocalTime {
     pub fn now() -> Self {
-        #[repr(C)]
-        struct Tm {
-            sec: c_int,
-            min: c_int,
-            hour: c_int,
-            mday: c_int,
-            mon: c_int,
-            year: c_int,
-            wday: c_int,
-            yday: c_int,
-            isdst: c_int,
-            gmtoff: c_long,
-            zone: *mut c_char,
-        }
-        unsafe extern "C" {
-            fn time(out: *mut i64) -> i64;
-            fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
-        }
-        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
-        let tm = unsafe {
-            let now = time(std::ptr::null_mut());
-            localtime_r(&now, tm.as_mut_ptr());
-            tm.assume_init()
-        };
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let p = clock::local_parts(secs);
         Self {
-            year: tm.year + 1900,
-            month: (tm.mon + 1) as u32,
-            day: tm.mday as u32,
-            hour: tm.hour as u32,
-            minute: tm.min as u32,
+            year: p.year,
+            month: p.month,
+            day: p.day,
+            hour: p.hour,
+            minute: p.minute,
         }
     }
 }
@@ -340,6 +357,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::wav;
 
     /// A fresh directory under `target/` for one test.
     fn scratch_dir(name: &str) -> PathBuf {
@@ -389,11 +407,11 @@ mod tests {
         let mut output = open(&wav, false).unwrap();
         output.write(&samples).unwrap();
         output.finish().unwrap();
-        assert_eq!(output.size(), 48);
+        assert_eq!(output.size(), wav::HEADER_LEN as u64 + 4);
         drop(output);
         let bytes = fs::read(&wav).unwrap();
-        assert_eq!(bytes[..44], crate::wav::header(16_000, 1, 4));
-        assert_eq!(bytes[44..], [0x00, 0x40, 0x00, 0xc0]);
+        assert_eq!(bytes[..wav::HEADER_LEN], wav::header(16_000, 1, 4));
+        assert_eq!(bytes[wav::HEADER_LEN..], [0x00, 0x40, 0x00, 0xc0]);
 
         let raw = dir.join("a.raw");
         let mut output = open(&raw, false).unwrap();
@@ -426,8 +444,8 @@ mod tests {
         output.finish().unwrap();
         drop(output);
         let bytes = fs::read(&wav).unwrap();
-        assert_eq!(bytes[..44], crate::wav::header(48_000, 2, 4));
-        assert_eq!(bytes[44..], [0x00, 0x40, 0x00, 0xc0]);
+        assert_eq!(bytes[..wav::HEADER_LEN], wav::header(48_000, 2, 4));
+        assert_eq!(bytes[wav::HEADER_LEN..], [0x00, 0x40, 0x00, 0xc0]);
 
         let flac = dir.join("a.flac");
         let mut output = Output::open(&flac, false, 48_000, 2, Format::Wav, String::new).unwrap();
@@ -438,6 +456,20 @@ mod tests {
         assert_eq!(reader.streaminfo().channels, 2);
         let samples: Vec<i32> = reader.samples().map(Result::unwrap).collect();
         assert_eq!(samples, [16384, -16384, 0, 8192]);
+    }
+
+    #[test]
+    fn silence_fills_every_channel() {
+        let dir = scratch_dir("silence");
+        let path = dir.join("a.raw");
+        let mut output = Output::open(&path, false, 16_000, 2, Format::Wav, String::new).unwrap();
+        output.write(&[0.5, 0.5]).unwrap();
+        assert!(output.write_silence(5000).unwrap());
+        output.finish().unwrap();
+        drop(output);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 4 + 5000 * 4);
+        assert!(bytes[4..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -492,7 +524,7 @@ mod tests {
         );
         drop(output);
         let bytes = fs::read(dir.join("chrome-2026-12-13_1624.wav")).unwrap();
-        assert_eq!(bytes, crate::wav::header(16_000, 1, 0));
+        assert_eq!(bytes, wav::header(16_000, 1, 0));
     }
 
     #[test]

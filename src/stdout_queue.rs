@@ -1,7 +1,7 @@
 //! Writes stdout from a thread of its own, through a queue of limited size, so that a slow
 //! reader of stdout does not hold up the main loop (and with it the file given with `--tee`).
 //! When the reader falls so far behind that the queue is full, new audio is skipped on stdout
-//! instead of waiting.
+//! instead of waiting. Silence takes no room in the queue, so it is never skipped.
 
 use std::{
     collections::VecDeque,
@@ -16,9 +16,18 @@ use std::{
 /// How many bytes the thread takes from the queue for one write.
 const WRITE_LEN: usize = 64 * 1024;
 
+/// A run of what to write, in order.
+enum Segment {
+    /// This many bytes from the front of `State::data`.
+    Data(usize),
+    /// This many zero bytes.
+    Silence(u64),
+}
+
 #[derive(Default)]
 struct State {
-    queue: VecDeque<u8>,
+    segments: VecDeque<Segment>,
+    data: VecDeque<u8>,
     /// No more bytes come: the thread writes what is left and ends.
     closing: bool,
     /// The write that failed; the thread has ended.
@@ -77,13 +86,32 @@ impl StdoutQueue {
         if let Some(e) = state.error.take() {
             return Err(e);
         }
-        if state.queue.len() + bytes.len() > self.limit {
+        if state.data.len() + bytes.len() > self.limit {
             return Ok(Pushed::Skipped);
         }
-        state.queue.extend(bytes);
+        state.data.extend(bytes);
+        match state.segments.back_mut() {
+            Some(Segment::Data(len)) => *len += bytes.len(),
+            _ => state.segments.push_back(Segment::Data(bytes.len())),
+        }
         drop(state);
         self.shared.ready.notify_one();
         Ok(Pushed::Queued)
+    }
+
+    /// Queues `len` zero bytes. They take no room, so they are never skipped.
+    pub fn push_silence(&mut self, len: u64) -> io::Result<()> {
+        let mut state = self.shared.lock();
+        if let Some(e) = state.error.take() {
+            return Err(e);
+        }
+        match state.segments.back_mut() {
+            Some(Segment::Silence(n)) => *n += len,
+            _ => state.segments.push_back(Segment::Silence(len)),
+        }
+        drop(state);
+        self.shared.ready.notify_one();
+        Ok(())
     }
 
     /// Bytes written to `out` so far.
@@ -117,18 +145,33 @@ fn write_loop(mut out: impl Write, shared: &Shared) {
     loop {
         {
             let mut state = shared.lock();
-            while state.queue.is_empty() && !state.closing {
+            while state.segments.is_empty() && !state.closing {
                 state = shared
                     .ready
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            if state.queue.is_empty() {
-                break;
-            }
-            let len = state.queue.len().min(WRITE_LEN);
             bytes.clear();
-            bytes.extend(state.queue.drain(..len));
+            match state.segments.front_mut() {
+                None => break,
+                Some(Segment::Data(n)) => {
+                    let len = (*n).min(WRITE_LEN);
+                    *n -= len;
+                    let done = *n == 0;
+                    bytes.extend(state.data.drain(..len));
+                    if done {
+                        state.segments.pop_front();
+                    }
+                }
+                Some(Segment::Silence(n)) => {
+                    let len = (*n).min(WRITE_LEN as u64);
+                    *n -= len;
+                    if *n == 0 {
+                        state.segments.pop_front();
+                    }
+                    bytes.resize(len as usize, 0);
+                }
+            }
         }
         if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
             shared.lock().error = Some(e);
@@ -204,6 +247,27 @@ mod tests {
         go.send(()).unwrap();
         queue.finish().unwrap();
         assert_eq!(queue.written(), 7);
+    }
+
+    #[test]
+    fn silence_keeps_its_place_and_takes_no_room() {
+        let (started, writing) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let mut queue = StdoutQueue::new(Probe { started, go: wait }, 4);
+        queue.push(&[1, 2]).unwrap();
+        assert_eq!(writing.recv().unwrap(), [1, 2]);
+        queue.push_silence(3).unwrap();
+        queue.push(&[3, 4, 5, 6]).unwrap();
+        // The queue is full of data, but silence still goes in.
+        queue.push_silence(2).unwrap();
+        assert_eq!(queue.push(&[7]).unwrap(), Pushed::Skipped);
+        for expected in [&[0, 0, 0][..], &[3, 4, 5, 6], &[0, 0]] {
+            go.send(()).unwrap();
+            assert_eq!(writing.recv().unwrap(), expected);
+        }
+        go.send(()).unwrap();
+        queue.finish().unwrap();
+        assert_eq!(queue.written(), 11);
     }
 
     #[test]
