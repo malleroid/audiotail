@@ -13,11 +13,16 @@ pub struct Mixer {
     release: f32,
 }
 
+/// A level change of `db` decibels as a factor.
+pub fn gain(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
 impl Mixer {
     /// A mixer for audio at `sample_rate`, raising the microphone by `mic_gain_db`.
     pub fn new(sample_rate: f64, mic_gain_db: f32) -> Self {
         Self {
-            mic_gain: 10f32.powf(mic_gain_db / 20.0),
+            mic_gain: gain(mic_gain_db),
             gain: 1.0,
             release: (-1.0 / (RELEASE_SECONDS * sample_rate)).exp() as f32,
         }

@@ -22,6 +22,7 @@ use crate::{
     silence::{SILENT_SECONDS, SilenceWatch},
     status::{self, AutoStopState, Status},
     targets::App,
+    tracks::Tracks,
 };
 
 const SIGINT: c_int = 2;
@@ -56,15 +57,25 @@ const STDOUT_QUEUE_SECONDS: u32 = 10;
 /// silence lasts `--stop-after-silence`, or a SIGINT / SIGTERM arrives.
 pub fn run(options: CaptureOptions) -> ExitCode {
     let auto_stem = || auto_stem(&options.bundle_ids, options.app_label.as_deref());
-    let open = |path: &Path, rate: u32| {
-        Output::open(path, options.force, rate, options.dir_format, auto_stem).map_err(|e| {
+    let open = |path: &Path, rate: u32, channels: u16| {
+        Output::open(
+            path,
+            options.force,
+            rate,
+            channels,
+            options.dir_format,
+            auto_stem,
+        )
+        .map_err(|e| {
             let hint: Vec<&str> = e.hint.as_deref().into_iter().collect();
             log::error(&e.summary, &hint);
         })
     };
+    // With the microphone, the file of --tee keeps it apart from the apps.
+    let tee_channels = if options.mic_gain_db.is_some() { 2 } else { 1 };
     let tee = match &options.tee {
         None => None,
-        Some(path) => match open(path, options.tee_rate) {
+        Some(path) => match open(path, options.tee_rate, tee_channels) {
             Ok(tee) => Some(tee),
             Err(()) => return ExitCode::FAILURE,
         },
@@ -73,7 +84,7 @@ pub fn run(options: CaptureOptions) -> ExitCode {
         // Written from a thread of its own, so that a slow reader does not hold up the file.
         (_, Some(_)) => Output::stdout_queued(options.output_rate, STDOUT_QUEUE_SECONDS),
         (None, None) => Output::stdout(),
-        (Some(path), None) => match open(path, options.output_rate) {
+        (Some(path), None) => match open(path, options.output_rate, 1) {
             Ok(output) => output,
             Err(()) => return ExitCode::FAILURE,
         },
@@ -85,9 +96,14 @@ pub fn run(options: CaptureOptions) -> ExitCode {
     match (&outputs.main, &outputs.tee) {
         (_, Some(tee)) => log::info(
             &format!(
-                "writing to {} ({} Hz) and stdout ({} Hz)",
+                "writing to {} ({} Hz{}) and stdout ({} Hz)",
                 tee.name(),
                 options.tee_rate,
+                if tee_channels == 2 {
+                    ", apps left, mic right"
+                } else {
+                    ""
+                },
                 options.output_rate
             ),
             &[],
@@ -178,9 +194,11 @@ fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
         .collect();
     let mut capture: Option<Capture> = None;
     let mut resampler: Option<Resampler> = None;
-    // For the file of --tee, when its rate differs from the output's.
+    // For the file of --tee: two tracks with the microphone, else the output's signal again
+    // when the rates differ.
+    let mut tee_tracks: Option<Tracks> = None;
     let mut tee_resampler: Option<Resampler> = None;
-    let mut tee_resampled = Vec::new();
+    let mut tee_samples = Vec::new();
     let mut waiting_logged = false;
     let mut playing = false;
     let mut silence = SilenceWatch::default();
@@ -312,24 +330,41 @@ fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
             .as_mut()
             .expect("set just above")
             .process(signal, &mut resampled);
-        if outputs.tee.is_some() && tee_rate != output_rate {
-            if tee_resampler.as_ref().map(Resampler::input_rate) != Some(input_rate) {
-                tee_resampler = Some(Resampler::new(input_rate, tee_rate));
+        let tee_own_samples = match (&outputs.tee, mic_gain_db) {
+            (None, _) => false,
+            (Some(_), Some(gain_db)) => {
+                if tee_tracks.as_ref().map(Tracks::input_rate) != Some(input_rate) {
+                    tee_tracks = Some(Tracks::new(input_rate, tee_rate, gain_db));
+                }
+                tee_samples.clear();
+                tee_tracks.as_mut().expect("set just above").process(
+                    &chunk.app,
+                    &chunk.mic,
+                    &mut tee_samples,
+                );
+                true
             }
-            tee_resampled.clear();
-            tee_resampler
-                .as_mut()
-                .expect("set just above")
-                .process(signal, &mut tee_resampled);
-        }
+            (Some(_), None) if tee_rate != output_rate => {
+                if tee_resampler.as_ref().map(Resampler::input_rate) != Some(input_rate) {
+                    tee_resampler = Some(Resampler::new(input_rate, tee_rate));
+                }
+                tee_samples.clear();
+                tee_resampler
+                    .as_mut()
+                    .expect("set just above")
+                    .process(signal, &mut tee_samples);
+                true
+            }
+            (Some(_), None) => false,
+        };
         capture.recycle(chunk);
 
         // The file first: with --tee, stdout only queues the samples for its own thread.
         if let Some(tee) = &mut outputs.tee {
-            let samples = if tee_rate == output_rate {
-                &resampled
+            let samples = if tee_own_samples {
+                &tee_samples
             } else {
-                &tee_resampled
+                &resampled
             };
             match write(tee, samples) {
                 Written::Ok => {}
