@@ -45,10 +45,10 @@ Without this permission, macOS shows no prompt and no error, and the tap deliver
 Run `audiotail` without `--app` from a terminal, and it asks what to record.
 
 1. **Apps**: the short names from the [config file](#config-file) come first, even when their apps are not running. Below them are the apps that Core Audio sees now, with helper processes counted as part of their app. `>` marks the apps that are playing, and these come first. Type to filter the list, press space to select (several are fine), and press Enter.
-2. **Settings**: apps, microphone (and its gain), rate, stop on silence, and output. Press Enter to start, or move to a line and press Enter to change it. Esc goes back, or quits from this screen.
+2. **Settings**: apps, microphone (and its gain), rate, stop on silence, and output, plus the file of `--tee` when the audio goes to stdout. Press Enter to start, or move to a line and press Enter to change it. Esc goes back, or quits from this screen.
 3. **Start**: if you picked an app by bundle ID, audiotail offers to save the picked apps as a short name in the config file. Then it prints the command that records the same way, so that you can run it again later.
 
-Unless the command line or the config file says otherwise, the interactive mode stops after 15 minutes of silence. When stdout is a terminal, it saves to `output_dir` (or the current directory), with a name made from the app and the start time. When stdout is a pipe or a redirect, the audio goes to stdout.
+Unless the command line or the config file says otherwise, the interactive mode stops after 15 minutes of silence. When stdout is a terminal, it saves to `output_dir` (or the current directory), with a name made from the app and the start time. When stdout is a pipe or a redirect, the audio goes to stdout. The program reading it expects the audio there and at the rate it was started with, so the output and the rate cannot be changed on the settings screen; set the rate with `--rate`. A `tee` line sets a file to keep as well (see [Keep a file while streaming](#keep-a-file-while-streaming)), with its own rate.
 
 The keys are read from the terminal and the questions are shown on stderr, so stdout can still be piped into another command.
 
@@ -111,6 +111,32 @@ audiotail --app us.zoom.xos --tee call.flac --tee-rate 48000 | your-transcriber 
 - With `--mic`, the file has two channels: the apps on the left and the microphone on the right, after `--mic-gain`. stdout stays the mono mix. This keeps your own voice apart from the other side, for example to tell who spoke in a transcript. Without `--mic`, the file is mono.
 - If the reader of stdout goes away, audiotail warns and keeps recording into the file until it is stopped.
 - stdout is written from a thread of its own, so a slow reader does not hold up the file. If the reader falls more than 10 s behind, audiotail skips audio on stdout, not in the file, and warns.
+
+### Start time and gaps
+
+From the first sample on, audiotail keeps the stream in step with the clock. When no audio comes for a while (no matching process, the capture being recreated, or dropped frames), it writes silence for that time, to stdout and to the file alike. The start time plus a position in the stream is then the time that sound was captured. Gaps under 0.1 s are left alone, and nothing is written before the first sample.
+
+WAV and FLAC files record the start time in local time with milliseconds: in the `ICRD` field of the WAV file's INFO chunk, and in the `DATE` tag of the FLAC file.
+
+### Events for programs
+
+`--events <PATH>` writes what happens while recording as JSON Lines, one object per line. audiotail appends to the file and creates it if needed. A FIFO or `/dev/fd/<N>` works too, so nothing has to stay on disk:
+
+```sh
+audiotail --app us.zoom.xos --events /dev/fd/3 \
+  3> >(jq -c 'select(.event == "started")' >&2) | your-transcriber -
+```
+
+Every event has `event` and `at` (local time, RFC 3339 with milliseconds). Events and fields may be added later, so ignore the ones you do not know.
+
+| `event` | When | Other fields |
+| --- | --- | --- |
+| `targets` | The captured processes change | `processes` (each with `pid` and `bundle_id`), `mic` (the device's name, or `null`) |
+| `started` | The first sample is captured; `at` is its time | `rate`, `channels`, `path` (`null` for stdout), `tee` (`path`, `rate` and `channels`, or `null`) |
+| `gap` | Silence was written for a stretch without audio | `offset_ms` (the position in the stream), `duration_ms` |
+| `stdout_skipped` | With `--tee`, audio was skipped on stdout because its reader fell behind; stdout is now behind the clock by that much | `duration_ms` |
+| `stdout_closed` | With `--tee`, the reader of stdout went away | |
+| `stopped` | The recording ended | `reason` (`signal`, `silence`, `stdout_closed`, `size_limit` or `error`), `duration_ms` (the length of the stream) |
 
 ### Stop on silence
 
