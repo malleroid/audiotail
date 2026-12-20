@@ -11,6 +11,7 @@ use std::{
 use crate::{
     flac::{self, FlacWriter},
     pcm,
+    stdout_queue::{Pushed, StdoutQueue},
     wav::WavWriter,
 };
 
@@ -41,6 +42,8 @@ impl Format {
 
 enum Sink {
     Stdout(io::StdoutLock<'static>),
+    /// Stdout written from a thread of its own.
+    Queued(StdoutQueue),
     Raw(File),
     Wav(WavWriter<File>),
     Flac(Box<FlacWriter<File>>),
@@ -55,6 +58,8 @@ pub struct Output {
     shorts: Vec<i16>,
     /// Bytes written to stdout.
     written: u64,
+    /// Samples skipped on a queued stdout since the last [`Output::take_skipped`].
+    skipped: u64,
 }
 
 /// Why the output could not be opened: a summary and an optional hint.
@@ -70,6 +75,14 @@ const MAX_NAME_SUFFIX: u32 = 1000;
 impl Output {
     pub fn stdout() -> Self {
         Self::new(Sink::Stdout(io::stdout().lock()), None)
+    }
+
+    /// Stdout written from a thread of its own, so that a slow reader does not hold up the
+    /// caller. Up to `seconds` of audio at `sample_rate` wait for the reader; what comes on
+    /// top of that is skipped (see [`Output::take_skipped`]).
+    pub fn stdout_queued(sample_rate: u32, seconds: u32) -> Self {
+        let limit = sample_rate as usize * pcm::BYTES_PER_SAMPLE * seconds as usize;
+        Self::new(Sink::Queued(StdoutQueue::new(io::stdout(), limit)), None)
     }
 
     /// Opens `path` for writing at `sample_rate`. `-` is stdout. An existing directory gets a
@@ -124,6 +137,7 @@ impl Output {
             bytes: Vec::new(),
             shorts: Vec::new(),
             written: 0,
+            skipped: 0,
         }
     }
 
@@ -148,6 +162,11 @@ impl Output {
                 out.write_all(&self.bytes).and_then(|()| out.flush())?;
                 self.written += self.bytes.len() as u64;
             }
+            Sink::Queued(queue) => {
+                if queue.push(&self.bytes)? == Pushed::Skipped {
+                    self.skipped += samples.len() as u64;
+                }
+            }
             Sink::Raw(file) => file.write_all(&self.bytes)?,
             Sink::Wav(wav) => return wav.write(&self.bytes),
             Sink::Flac(_) => unreachable!("written above"),
@@ -159,17 +178,24 @@ impl Output {
     pub fn finish(&mut self) -> io::Result<()> {
         match &mut self.sink {
             Sink::Stdout(out) => out.flush(),
+            Sink::Queued(queue) => queue.finish(),
             Sink::Raw(file) => file.flush(),
             Sink::Wav(wav) => wav.finish(),
             Sink::Flac(flac) => flac.finish(),
         }
     }
 
+    /// Samples skipped on a queued stdout since the last call, as its reader fell behind.
+    pub fn take_skipped(&mut self) -> u64 {
+        std::mem::take(&mut self.skipped)
+    }
+
     /// The size of the file, or the bytes written to stdout.
     pub fn size(&self) -> u64 {
-        match &self.path {
-            Some(path) => std::fs::metadata(path).map_or(0, |m| m.len()),
-            None => self.written,
+        match (&self.path, &self.sink) {
+            (Some(path), _) => std::fs::metadata(path).map_or(0, |m| m.len()),
+            (None, Sink::Queued(queue)) => queue.written(),
+            (None, _) => self.written,
         }
     }
 

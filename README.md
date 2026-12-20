@@ -97,6 +97,20 @@ Ctrl-C stops the recording and finishes the file.
 
 The recording can be passed on to other tools, for example a speech recognizer such as [whisper.cpp](https://github.com/ggml-org/whisper.cpp) or [speech.cpp](https://github.com/nyosegawa/speech-cpp) to transcribe it.
 
+### Keep a file while streaming
+
+`--tee <FILE|DIR>` writes the audio to a file as well as to stdout, for example to keep the recording of a call that another tool is transcribing.
+
+```sh
+audiotail --app us.zoom.xos --tee call.flac --tee-rate 48000 | your-transcriber -
+```
+
+- The file follows the rules of `-o`: the extension picks the format, and a directory gets an automatic name. `--force` overwrites an existing file.
+- `--tee-rate <HZ>` sets the file's sample rate. It defaults to `--rate`, so stdout can stay at 16000 Hz for speech recognition while the file keeps 48000 Hz.
+- `--tee` needs the audio on stdout, so it cannot be combined with `-o <FILE>`.
+- If the reader of stdout goes away, audiotail warns and keeps recording into the file until it is stopped.
+- stdout is written from a thread of its own, so a slow reader does not hold up the file. If the reader falls more than 10 s behind, audiotail skips audio on stdout, not in the file, and warns.
+
 ### Stop on silence
 
 `--stop-after-silence <MINUTES>` stops after that many minutes without sound, so that a recording does not run on after the meeting ends. Sound is a peak of -60 dBFS or more. The count starts at the first sound, so waiting for a meeting to begin does not stop it. `0` never stops, and is the default outside the interactive mode.
@@ -125,6 +139,8 @@ output_format = "wav"     # "wav" or "flac": the format when -o is given a direc
 output_dir = "~/Recordings/audiotail"   # where the interactive mode saves by default
 mic = false               # default for --mic; --no-mic turns it off
 mic_gain = 0              # default for --mic-gain, in dB (-40 to 40)
+tee = "~/Recordings/audiotail/"   # default for --tee while writing to stdout; --no-tee turns it off
+tee_rate = 48000          # default for --tee-rate (8000 to 192000)
 
 # Short names for --app: `audiotail --app meet` records both browsers.
 [apps.meet]
@@ -135,6 +151,7 @@ macos = ["com.tinyspeck.slackmacgap"]
 ```
 
 - Options on the command line win over the file, and the file wins over the built-in defaults. For example, `--stop-after-silence 0` turns off a limit set in the file.
+- `tee` applies only when the audio goes to stdout. With `-o <FILE>`, it is ignored.
 - Short names use lowercase letters, digits, `-` and `_`. Each one lists its bundle IDs per OS. Only `macos` is used for now, and `linux` is accepted and ignored.
 - When the interactive mode saves a short name, it keeps the comments and the order in the file, and creates the file if it does not exist.
 - Unknown keys and invalid values are errors. The message shows the file, the line and what is wrong.

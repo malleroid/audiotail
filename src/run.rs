@@ -48,29 +48,54 @@ struct WatchedApp {
     warned_not_found: bool,
 }
 
+/// How much audio may wait for a slow reader of stdout while `--tee` writes a file.
+const STDOUT_QUEUE_SECONDS: u32 = 10;
+
 /// Streams the audio of the apps' processes as s16le mono at the output rate, to stdout or a
-/// file, until the output closes or fills up, silence lasts `--stop-after-silence`, or a
-/// SIGINT / SIGTERM arrives.
+/// file (and with `--tee` to a file as well as stdout), until the output closes or fills up,
+/// silence lasts `--stop-after-silence`, or a SIGINT / SIGTERM arrives.
 pub fn run(options: CaptureOptions) -> ExitCode {
-    let mut output = match &options.output {
-        None => Output::stdout(),
-        Some(path) => match Output::open(
-            path,
-            options.force,
-            options.output_rate,
-            options.dir_format,
-            || auto_stem(&options.bundle_ids, options.app_label.as_deref()),
-        ) {
-            Ok(output) => output,
-            Err(e) => {
-                let hint: Vec<&str> = e.hint.as_deref().into_iter().collect();
-                log::error(&e.summary, &hint);
-                return ExitCode::FAILURE;
-            }
+    let auto_stem = || auto_stem(&options.bundle_ids, options.app_label.as_deref());
+    let open = |path: &Path, rate: u32| {
+        Output::open(path, options.force, rate, options.dir_format, auto_stem).map_err(|e| {
+            let hint: Vec<&str> = e.hint.as_deref().into_iter().collect();
+            log::error(&e.summary, &hint);
+        })
+    };
+    let tee = match &options.tee {
+        None => None,
+        Some(path) => match open(path, options.tee_rate) {
+            Ok(tee) => Some(tee),
+            Err(()) => return ExitCode::FAILURE,
         },
     };
-    if output.path().is_some() {
-        log::info(&format!("writing to {}", output.name()), &[]);
+    let output = match (&options.output, &tee) {
+        // Written from a thread of its own, so that a slow reader does not hold up the file.
+        (_, Some(_)) => Output::stdout_queued(options.output_rate, STDOUT_QUEUE_SECONDS),
+        (None, None) => Output::stdout(),
+        (Some(path), None) => match open(path, options.output_rate) {
+            Ok(output) => output,
+            Err(()) => return ExitCode::FAILURE,
+        },
+    };
+    let mut outputs = Outputs {
+        main: Some(output),
+        tee,
+    };
+    match (&outputs.main, &outputs.tee) {
+        (_, Some(tee)) => log::info(
+            &format!(
+                "writing to {} ({} Hz) and stdout ({} Hz)",
+                tee.name(),
+                options.tee_rate,
+                options.output_rate
+            ),
+            &[],
+        ),
+        (Some(main), None) if main.path().is_some() => {
+            log::info(&format!("writing to {}", main.name()), &[]);
+        }
+        _ => {}
     }
 
     unsafe {
@@ -78,17 +103,40 @@ pub fn run(options: CaptureOptions) -> ExitCode {
         signal(SIGTERM, request_stop);
     }
 
-    let code = stream(options, &mut output);
+    let mut code = stream(options, &mut outputs);
     log::end_status();
     // Also after a failed write: the WAV header then still covers what was written.
-    if let Err(e) = output.finish() {
-        log::error(
-            &format!("finishing {} failed", output.name()),
-            &[&e.to_string()],
-        );
-        return ExitCode::FAILURE;
+    for output in [outputs.tee.as_mut(), outputs.main.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        match output.finish() {
+            Ok(()) => {}
+            Err(e) if output.path().is_none() && e.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(e) => {
+                log::error(
+                    &format!("finishing {} failed", output.name()),
+                    &[&e.to_string()],
+                );
+                code = ExitCode::FAILURE;
+            }
+        }
     }
     code
+}
+
+/// Where the audio goes: `main` is stdout or the file of `--output`, `tee` the file of
+/// `--tee`. With `--tee`, `main` (stdout) is dropped when its reader goes away.
+struct Outputs {
+    main: Option<Output>,
+    tee: Option<Output>,
+}
+
+impl Outputs {
+    /// The output whose size the status line shows: the file, if any.
+    fn shown(&self) -> Option<&Output> {
+        self.tee.as_ref().or(self.main.as_ref())
+    }
 }
 
 /// `<app>-<date>_<time>` for a file in a directory given with `-o`. `<app>` is the short name
@@ -105,11 +153,12 @@ pub fn auto_stem(bundle_ids: &[String], short_name: Option<&str>) -> String {
     output::auto_stem(&label, LocalTime::now())
 }
 
-fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
+fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
     let CaptureOptions {
         bundle_ids,
         poll_interval,
         output_rate,
+        tee_rate,
         stop_after_silence,
         mic_gain_db,
         ..
@@ -129,6 +178,9 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
         .collect();
     let mut capture: Option<Capture> = None;
     let mut resampler: Option<Resampler> = None;
+    // For the file of --tee, when its rate differs from the output's.
+    let mut tee_resampler: Option<Resampler> = None;
+    let mut tee_resampled = Vec::new();
     let mut waiting_logged = false;
     let mut playing = false;
     let mut silence = SilenceWatch::default();
@@ -141,7 +193,7 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
 
     while !STOP.load(Ordering::Relaxed) {
         if show_status && Instant::now() >= next_status {
-            update_status(started, output, peak, auto_stop.as_ref());
+            update_status(started, outputs.shown(), peak, auto_stop.as_ref());
             peak = 0.0;
             next_status = Instant::now() + STATUS_INTERVAL;
         }
@@ -175,11 +227,26 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
             if let Some(dropped) = capture.as_ref().map(Capture::take_dropped_frames)
                 && dropped > 0
             {
-                let detail = match output.path() {
+                let detail = match outputs.shown().and_then(Output::path) {
                     None => "The reader of stdout is not keeping up.".to_string(),
                     Some(path) => format!("Writing to {} is not keeping up.", path.display()),
                 };
                 log::warning(&format!("dropped {dropped} frames"), &[&detail]);
+            }
+            if let Some(main) = &mut outputs.main {
+                let skipped = main.take_skipped();
+                if skipped > 0 {
+                    log::warning(
+                        &format!(
+                            "skipped {:.1} s of audio on stdout",
+                            skipped as f64 / f64::from(output_rate)
+                        ),
+                        &[&format!(
+                            "The reader of stdout fell more than {STDOUT_QUEUE_SECONDS} s \
+                             behind. The file still gets all of it."
+                        )],
+                    );
+                }
             }
             next_poll = Instant::now() + poll_interval;
         }
@@ -245,34 +312,96 @@ fn stream(options: CaptureOptions, output: &mut Output) -> ExitCode {
             .as_mut()
             .expect("set just above")
             .process(signal, &mut resampled);
-        capture.recycle(chunk);
-        match output.write(&resampled) {
-            Ok(true) => {}
-            Ok(false) => {
-                log::warning(
-                    &format!("{} reached the 4 GB limit of WAV; stopping", output.name()),
-                    &["Start another recording to keep going."],
-                );
-                break;
+        if outputs.tee.is_some() && tee_rate != output_rate {
+            if tee_resampler.as_ref().map(Resampler::input_rate) != Some(input_rate) {
+                tee_resampler = Some(Resampler::new(input_rate, tee_rate));
             }
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
-            Err(e) => {
-                log::error(
-                    &format!("writing to {} failed", output.name()),
-                    &[&e.to_string()],
-                );
-                return ExitCode::FAILURE;
+            tee_resampled.clear();
+            tee_resampler
+                .as_mut()
+                .expect("set just above")
+                .process(signal, &mut tee_resampled);
+        }
+        capture.recycle(chunk);
+
+        // The file first: with --tee, stdout only queues the samples for its own thread.
+        if let Some(tee) = &mut outputs.tee {
+            let samples = if tee_rate == output_rate {
+                &resampled
+            } else {
+                &tee_resampled
+            };
+            match write(tee, samples) {
+                Written::Ok => {}
+                Written::Full | Written::Closed => break,
+                Written::Failed => return ExitCode::FAILURE,
+            }
+        }
+        if let Some(main) = &mut outputs.main {
+            match write(main, &resampled) {
+                Written::Ok => {}
+                Written::Closed => match &outputs.tee {
+                    Some(tee) => {
+                        log::warning(
+                            &format!("stdout was closed; still recording to {}", tee.name()),
+                            &[],
+                        );
+                        outputs.main = None;
+                    }
+                    None => break,
+                },
+                Written::Full => break,
+                Written::Failed => return ExitCode::FAILURE,
             }
         }
     }
     ExitCode::SUCCESS
 }
 
-fn update_status(started: Instant, output: &Output, peak: f32, auto_stop: Option<&AutoStop>) {
+/// How a write ended.
+enum Written {
+    Ok,
+    /// A WAV file reached its size limit.
+    Full,
+    /// The reader of stdout went away.
+    Closed,
+    /// Reported already.
+    Failed,
+}
+
+fn write(output: &mut Output, samples: &[f32]) -> Written {
+    match output.write(samples) {
+        Ok(true) => Written::Ok,
+        Ok(false) => {
+            log::warning(
+                &format!("{} reached the 4 GB limit of WAV; stopping", output.name()),
+                &["Start another recording to keep going."],
+            );
+            Written::Full
+        }
+        Err(e) if output.path().is_none() && e.kind() == io::ErrorKind::BrokenPipe => {
+            Written::Closed
+        }
+        Err(e) => {
+            log::error(
+                &format!("writing to {} failed", output.name()),
+                &[&e.to_string()],
+            );
+            Written::Failed
+        }
+    }
+}
+
+fn update_status(
+    started: Instant,
+    output: Option<&Output>,
+    peak: f32,
+    auto_stop: Option<&AutoStop>,
+) {
     let now = Instant::now();
     let status = Status {
         elapsed: now - started,
-        bytes: output.size(),
+        bytes: output.map_or(0, Output::size),
         peak,
         auto_stop: match auto_stop {
             None => AutoStopState::Off,
