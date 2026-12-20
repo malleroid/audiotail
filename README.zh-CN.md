@@ -97,6 +97,20 @@ REC 12:34  3.2 MB  [#######---]  stops after 14:05 more silence
 
 录好的音频还可以交给其他工具处理，例如用 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 或 [speech.cpp](https://github.com/nyosegawa/speech-cpp) 这类语音识别工具转写成文字。
 
+### 输出到 stdout 的同时保存文件
+
+`--tee <FILE|DIR>` 会在向 stdout 输出的同时，把同样的音频写入文件。例如一边用其他工具转写通话，一边保留通话录音。
+
+```sh
+audiotail --app us.zoom.xos --tee call.flac --tee-rate 48000 | your-transcriber -
+```
+
+- 文件的规则与 `-o` 相同：由扩展名决定格式，指定目录时自动命名。要覆盖已存在的文件，请加上 `--force`。
+- `--tee-rate <HZ>` 设置文件的采样率，默认与 `--rate` 相同。这样 stdout 可以保持 16000 Hz 供语音识别使用，文件则以 48000 Hz 保存。
+- `--tee` 要求音频输出到 stdout，因此不能与 `-o <FILE>` 同时使用。
+- 如果 stdout 的读取端退出，audiotail 会给出警告，并继续向文件录音，直到被停止。
+- stdout 由单独的线程写入，读取端较慢时不会拖慢文件的写入。如果读取端落后超过 10 秒，audiotail 会给出警告，并跳过 stdout 上的音频；文件中的音频不会被跳过。
+
 ### 无声时自动停止
 
 `--stop-after-silence <MINUTES>` 会在连续指定分钟数没有声音后停止录音，避免会议结束了录音还在继续。峰值达到 -60 dBFS 及以上即视为有声音。计时从第一次检测到声音时才开始，因此等待会议开始期间不会被误停。设为 `0` 表示永不停止，这也是非交互模式下的默认值。
@@ -125,6 +139,8 @@ output_format = "wav"     # "wav" 或 "flac"：-o 指定目录时使用的格式
 output_dir = "~/Recordings/audiotail"   # 交互模式默认的保存目录
 mic = false               # --mic 的默认值；可用 --no-mic 关闭
 mic_gain = 0              # --mic-gain 的默认值，单位为 dB（-40 到 40）
+tee = "~/Recordings/audiotail/"   # 输出到 stdout 时 --tee 的默认值；可用 --no-tee 关闭
+tee_rate = 48000          # --tee-rate 的默认值（8000 到 192000）
 
 # --app 的短名称：`audiotail --app meet` 会同时录制这两个浏览器
 [apps.meet]
@@ -135,6 +151,7 @@ macos = ["com.tinyspeck.slackmacgap"]
 ```
 
 - 命令行选项的优先级高于配置文件，配置文件又高于内置默认值。例如，`--stop-after-silence 0` 可以取消配置文件中设置的自动停止。
+- `tee` 只在音频输出到 stdout 时生效；指定 `-o <FILE>` 时会被忽略。
 - 短名称只能由小写字母、数字、`-` 和 `_` 组成。每个短名称按操作系统分别列出 bundle ID。目前只会用到 `macos`；`linux` 可以写，但会被忽略。
 - 交互模式保存短名称时，会保留文件中原有的注释和顺序；如果文件不存在，则会自动创建。
 - 遇到未知的键或无效的值会直接报错，错误信息会指出文件、行号和具体问题。
