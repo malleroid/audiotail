@@ -1,3 +1,6 @@
+/// Bytes in one s16le sample.
+pub const BYTES_PER_SAMPLE: usize = 2;
+
 /// A sample in -1.0..=1.0 as signed 16-bit; out-of-range values are clamped.
 pub fn to_s16(sample: f32) -> i16 {
     // NaN clamps to NaN, and `as` turns NaN into 0.

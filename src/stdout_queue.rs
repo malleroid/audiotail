@@ -1,0 +1,231 @@
+//! Writes stdout from a thread of its own, through a queue of limited size, so that a slow
+//! reader of stdout does not hold up the main loop (and with it the file given with `--tee`).
+//! When the reader falls so far behind that the queue is full, new audio is skipped on stdout
+//! instead of waiting.
+
+use std::{
+    collections::VecDeque,
+    io::{self, Write},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+
+/// How many bytes the thread takes from the queue for one write.
+const WRITE_LEN: usize = 64 * 1024;
+
+#[derive(Default)]
+struct State {
+    queue: VecDeque<u8>,
+    /// No more bytes come: the thread writes what is left and ends.
+    closing: bool,
+    /// The write that failed; the thread has ended.
+    error: Option<io::Error>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    ready: Condvar,
+    written: AtomicU64,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What became of bytes given to [`StdoutQueue::push`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pushed {
+    Queued,
+    /// The queue is full; the bytes were dropped.
+    Skipped,
+}
+
+pub struct StdoutQueue {
+    shared: Arc<Shared>,
+    limit: usize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl StdoutQueue {
+    /// Starts the thread writing to `out`, with room for `limit` bytes waiting.
+    pub fn new(out: impl Write + Send + 'static, limit: usize) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            ready: Condvar::new(),
+            written: AtomicU64::new(0),
+        });
+        let thread = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || write_loop(out, &shared))
+        };
+        Self {
+            shared,
+            limit,
+            thread: Some(thread),
+        }
+    }
+
+    /// Queues `bytes`, or skips them when they do not fit. Fails with the error of an earlier
+    /// write, such as `BrokenPipe` when the reader went away.
+    pub fn push(&mut self, bytes: &[u8]) -> io::Result<Pushed> {
+        let mut state = self.shared.lock();
+        if let Some(e) = state.error.take() {
+            return Err(e);
+        }
+        if state.queue.len() + bytes.len() > self.limit {
+            return Ok(Pushed::Skipped);
+        }
+        state.queue.extend(bytes);
+        drop(state);
+        self.shared.ready.notify_one();
+        Ok(Pushed::Queued)
+    }
+
+    /// Bytes written to `out` so far.
+    pub fn written(&self) -> u64 {
+        self.shared.written.load(Ordering::Relaxed)
+    }
+
+    /// Waits until what is queued has been written, and ends the thread.
+    pub fn finish(&mut self) -> io::Result<()> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+        self.shared.lock().closing = true;
+        self.shared.ready.notify_one();
+        let _ = thread.join();
+        match self.shared.lock().error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for StdoutQueue {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+fn write_loop(mut out: impl Write, shared: &Shared) {
+    let mut bytes = Vec::with_capacity(WRITE_LEN);
+    loop {
+        {
+            let mut state = shared.lock();
+            while state.queue.is_empty() && !state.closing {
+                state = shared
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.queue.is_empty() {
+                break;
+            }
+            let len = state.queue.len().min(WRITE_LEN);
+            bytes.clear();
+            bytes.extend(state.queue.drain(..len));
+        }
+        if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
+            shared.lock().error = Some(e);
+            return;
+        }
+        shared
+            .written
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    }
+    if let Err(e) = out.flush() {
+        shared.lock().error = Some(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// A writer that tells the test when a write starts, then holds it up until told to go on.
+    struct Probe {
+        started: mpsc::Sender<Vec<u8>>,
+        go: mpsc::Receiver<()>,
+    }
+
+    impl Write for Probe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.started.send(buf.to_vec()).unwrap();
+            self.go.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bytes_arrive_in_order_and_finish_waits_for_them() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        struct Collect(Arc<Mutex<Vec<u8>>>);
+        impl Write for Collect {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut queue = StdoutQueue::new(Collect(Arc::clone(&out)), 1024);
+        assert_eq!(queue.push(&[1, 2]).unwrap(), Pushed::Queued);
+        assert_eq!(queue.push(&[3]).unwrap(), Pushed::Queued);
+        queue.finish().unwrap();
+        assert_eq!(*out.lock().unwrap(), [1, 2, 3]);
+        assert_eq!(queue.written(), 3);
+    }
+
+    #[test]
+    fn a_full_queue_skips_instead_of_waiting() {
+        let (started, writing) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let mut queue = StdoutQueue::new(Probe { started, go: wait }, 4);
+        assert_eq!(queue.push(&[1, 2, 3]).unwrap(), Pushed::Queued);
+        // The thread took the bytes out of the queue and is held up writing them.
+        assert_eq!(writing.recv().unwrap(), [1, 2, 3]);
+        assert_eq!(queue.push(&[4, 5, 6]).unwrap(), Pushed::Queued);
+        assert_eq!(queue.push(&[7, 8]).unwrap(), Pushed::Skipped);
+        assert_eq!(queue.push(&[9]).unwrap(), Pushed::Queued);
+        go.send(()).unwrap();
+        assert_eq!(writing.recv().unwrap(), [4, 5, 6, 9]);
+        go.send(()).unwrap();
+        queue.finish().unwrap();
+        assert_eq!(queue.written(), 7);
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_on_the_next_push() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut queue = StdoutQueue::new(Closed, 1024);
+        queue.push(&[1]).unwrap();
+        let error = loop {
+            match queue.push(&[]) {
+                Ok(_) => thread::yield_now(),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(queue.finish().is_ok());
+    }
+}

@@ -42,6 +42,10 @@ pub struct Settings {
     pub force: bool,
     /// The format of a file named automatically.
     pub dir_format: Format,
+    /// `--tee`: a file written as well, while the destination is stdout.
+    pub tee: Option<PathBuf>,
+    /// `--tee-rate`; `None` follows `rate`.
+    pub tee_rate: Option<u32>,
 }
 
 impl Settings {
@@ -71,6 +75,7 @@ impl Settings {
                     .unwrap_or_else(|| cwd.to_path_buf()),
             ),
         };
+        let tee = crate::resolve_tee(args, file, destination == Destination::Stdout);
         Self {
             mic,
             mic_gain: args
@@ -90,7 +95,16 @@ impl Settings {
             dir_format: file
                 .and_then(|f| f.output_format)
                 .map_or(Format::Wav, Format::from),
+            tee,
+            tee_rate: args.tee_rate.or(file.and_then(|f| f.tee_rate)),
         }
+    }
+
+    /// The file for `--tee`: only while the destination is stdout.
+    fn active_tee(&self) -> Option<&Path> {
+        self.tee
+            .as_deref()
+            .filter(|_| self.destination == Destination::Stdout)
     }
 
     pub fn into_options(
@@ -100,6 +114,8 @@ impl Settings {
         poll_interval: Duration,
     ) -> CaptureOptions {
         CaptureOptions {
+            tee: self.active_tee().map(Path::to_path_buf),
+            tee_rate: self.tee_rate.unwrap_or(self.rate),
             bundle_ids,
             app_label,
             poll_interval,
@@ -189,7 +205,20 @@ pub fn command_line(
         words.push(poll_ms.to_string());
     }
     match &settings.destination {
-        Destination::Stdout => {}
+        Destination::Stdout => match settings.active_tee() {
+            Some(tee) => {
+                words.push("--tee".to_string());
+                words.push(tee.display().to_string());
+                if let Some(rate) = settings.tee_rate {
+                    words.push("--tee-rate".to_string());
+                    words.push(rate.to_string());
+                }
+                if settings.force {
+                    words.push("--force".to_string());
+                }
+            }
+            None => words.push("--no-tee".to_string()),
+        },
         Destination::Directory(dir) => {
             words.push("-o".to_string());
             let mut dir = dir.display().to_string();
@@ -864,8 +893,43 @@ mod tests {
         s.mic = false;
         assert_eq!(
             command_line(&["a.b".to_string()], &s, None, 1000),
-            "audiotail --app a.b --rate 16000 --stop-after-silence 15 --no-mic"
+            "audiotail --app a.b --rate 16000 --stop-after-silence 15 --no-mic --no-tee"
         );
+
+        s.tee = Some(PathBuf::from("/rec/"));
+        s.tee_rate = Some(48_000);
+        assert_eq!(
+            command_line(&["a.b".to_string()], &s, None, 1000),
+            "audiotail --app a.b --rate 16000 --stop-after-silence 15 --no-mic \
+             --tee /rec/ --tee-rate 48000 --force"
+        );
+    }
+
+    #[test]
+    fn tee_applies_only_while_writing_to_stdout() {
+        let f = file("tee = \"/rec/\"\ntee_rate = 48000\n");
+        let piped = Settings::resolve(&args(&[]), Some(&f), false, Path::new("/w"));
+        assert_eq!(piped.tee, Some(PathBuf::from("/rec/")));
+        let o = piped
+            .clone()
+            .into_options(vec![], None, Duration::from_secs(1));
+        assert_eq!(o.tee, Some(PathBuf::from("/rec/")));
+        assert_eq!(o.tee_rate, 48_000);
+
+        // Changed to a file on the settings screen: no tee.
+        let mut s = piped;
+        s.destination = Destination::File(PathBuf::from("/w/a.wav"));
+        let o = s.into_options(vec![], None, Duration::from_secs(1));
+        assert_eq!(o.tee, None);
+
+        // A terminal on stdout means a file by default, so the config file's tee is not used.
+        let s = Settings::resolve(&args(&[]), Some(&f), true, Path::new("/w"));
+        assert_eq!(s.tee, None);
+
+        // Without tee_rate, the tee follows the rate.
+        let s = Settings::resolve(&args(&["--tee", "a.flac"]), None, false, Path::new("/w"));
+        let o = s.into_options(vec![], None, Duration::from_secs(1));
+        assert_eq!(o.tee_rate, 16_000);
     }
 
     #[test]
@@ -875,6 +939,14 @@ mod tests {
         s.mic_gain = 6.0;
         s.rate = 48_000;
         s.stop_minutes = 0;
+        let line = command_line(&["a.b".to_string()], &s, None, 1000);
+        let words: Vec<&str> = line.split(' ').collect();
+        let parsed = Args::try_parse_from(words).unwrap();
+        let again = Settings::resolve(&parsed, None, false, Path::new("/rec"));
+        assert_eq!(again, s);
+
+        s.tee = Some(PathBuf::from("/rec/talk.flac"));
+        s.tee_rate = Some(44_100);
         let line = command_line(&["a.b".to_string()], &s, None, 1000);
         let words: Vec<&str> = line.split(' ').collect();
         let parsed = Args::try_parse_from(words).unwrap();

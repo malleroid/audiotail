@@ -38,6 +38,12 @@ pub struct Config {
     pub output_dir: Option<PathBuf>,
     /// The format of a file named automatically (`-o` given a directory).
     pub output_format: Option<OutputFormat>,
+    /// Default for `--tee`, used only while the audio goes to stdout; `~` is expanded when
+    /// loading.
+    pub tee: Option<PathBuf>,
+    /// Default for `--tee-rate`.
+    #[serde(default, deserialize_with = "rate")]
+    pub tee_rate: Option<u32>,
     /// Short names for `--app`.
     #[serde(default)]
     pub apps: BTreeMap<AppName, AppEntry>,
@@ -220,6 +226,7 @@ pub fn load(config_arg: Option<&OsStr>, env: &Env) -> Result<Option<Loaded>, Con
         )
     })?;
     config.output_dir = config.output_dir.map(|dir| env.expand_tilde(&dir));
+    config.tee = config.tee.map(|path| env.expand_tilde(&path));
     Ok(Some(Loaded { path, config }))
 }
 
@@ -476,6 +483,8 @@ mod tests {
             stop_after_silence = 15
             output_dir = "/rec"
             output_format = "flac"
+            tee = "/rec/talk.flac"
+            tee_rate = 48000
 
             [apps.meet]
             macos = ["com.google.Chrome", "com.vivaldi.Vivaldi"]
@@ -490,6 +499,8 @@ mod tests {
         assert_eq!(config.stop_after_silence, Some(15));
         assert_eq!(config.output_dir, Some(PathBuf::from("/rec")));
         assert_eq!(config.output_format, Some(OutputFormat::Flac));
+        assert_eq!(config.tee, Some(PathBuf::from("/rec/talk.flac")));
+        assert_eq!(config.tee_rate, Some(48_000));
         assert_eq!(config.apps.len(), 2);
     }
 
@@ -517,6 +528,10 @@ mod tests {
                 "unknown variant `mp3`, expected `wav` or `flac`",
             ),
             ("rat = 16000", "unknown field `rat`"),
+            (
+                "tee_rate = 7999",
+                "rate must be from 8000 to 192000, not 7999",
+            ),
             (
                 "mic_gain = 41",
                 "mic_gain must be from -40 to 40 dB, not 41",
@@ -641,6 +656,17 @@ mod tests {
             format!("invalid config file {}", path.display())
         );
         assert!(error.details[0].contains("line 1"), "{:?}", error.details);
+    }
+
+    #[test]
+    fn tee_expands_the_home_directory() {
+        let dir = scratch_dir("tee_tilde");
+        let path = dir.join("config.toml");
+        fs::write(&path, "tee = \"~/rec/\"").unwrap();
+        let loaded = load(Some(path.as_os_str()), &env(None, Some("/home/u")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.config.tee, Some(PathBuf::from("/home/u/rec/")));
     }
 
     #[test]

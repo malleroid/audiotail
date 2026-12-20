@@ -29,6 +29,8 @@ mod silence;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod status;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod stdout_queue;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod targets;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod wav;
@@ -41,7 +43,9 @@ use std::{
     time::Duration,
 };
 
-use clap::{CommandFactory, Parser, builder::NonEmptyStringValueParser, error::ErrorKind};
+use clap::{
+    ArgGroup, CommandFactory, Parser, builder::NonEmptyStringValueParser, error::ErrorKind,
+};
 
 use crate::output::Format;
 
@@ -50,7 +54,7 @@ use crate::output::Format;
 /// Writes s16le mono at --rate; logs go to stderr. Without --app, run from a terminal, asks
 /// which apps to record and where to save them.
 #[derive(Parser, Debug)]
-#[command(version)]
+#[command(version, group = ArgGroup::new("file").args(["output", "tee"]).multiple(true))]
 struct Args {
     /// List the processes known to Core Audio and exit.
     #[arg(long)]
@@ -96,9 +100,33 @@ struct Args {
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// Overwrite the file given with --output if it exists.
-    #[arg(long, requires = "output")]
+    /// Overwrite the file given with --output or --tee if it exists.
+    #[arg(long, requires = "file")]
     force: bool,
+
+    /// Also write the audio to this file while streaming it to stdout [default: tee in the
+    /// config file, while writing to stdout].
+    ///
+    /// The file follows the rules of --output (.wav, .flac, else raw; a directory gets an
+    /// automatic name), at --tee-rate. Not with --output FILE. If the reader of stdout goes
+    /// away, the recording goes on into the file; if it falls more than 10 s behind, audio is
+    /// skipped on stdout rather than in the file.
+    #[arg(long, value_name = "FILE", overrides_with = "no_tee")]
+    tee: Option<PathBuf>,
+
+    /// Do not write the file of --tee, even if the config file says so.
+    #[arg(long, overrides_with = "tee")]
+    no_tee: bool,
+
+    /// Sample rate of the file of --tee, in Hz [default: tee_rate in the config file, else
+    /// --rate].
+    #[arg(
+        long,
+        value_name = "HZ",
+        value_parser = clap::value_parser!(u32)
+            .range(i64::from(config::MIN_RATE)..=i64::from(config::MAX_RATE)),
+    )]
+    tee_rate: Option<u32>,
 
     /// Stop after this many minutes without sound; 0 never stops [default:
     /// stop_after_silence in the config file, else 0].
@@ -162,6 +190,9 @@ pub struct CaptureOptions {
     pub poll_interval: Duration,
     pub output_rate: u32,
     pub output: Option<PathBuf>,
+    /// A file written as well as stdout (`output` is then `None`).
+    pub tee: Option<PathBuf>,
+    pub tee_rate: u32,
     /// The format of a file named automatically.
     pub dir_format: Format,
     pub force: bool,
@@ -175,6 +206,9 @@ fn main() -> ExitCode {
     let args = Args::parse();
     if args.list {
         return list();
+    }
+    if let Err(e) = check_tee(&args) {
+        Args::command().error(ErrorKind::ArgumentConflict, e).exit();
     }
     if args.apps.is_empty()
         && !interactive::should_start(
@@ -206,6 +240,38 @@ fn main() -> ExitCode {
     }
 }
 
+/// `--tee` writes stdout to a file as well, so the audio must go to stdout.
+fn check_tee(args: &Args) -> Result<(), &'static str> {
+    let Some(tee) = &args.tee else {
+        return Ok(());
+    };
+    if tee.as_os_str() == "-" {
+        return Err("--tee takes a file or a directory, not -");
+    }
+    match &args.output {
+        Some(output) if output.as_os_str() != "-" => {
+            Err("--tee cannot be used with --output FILE; the audio must go to stdout")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether the audio goes to stdout: without `--output`, or with `--output -`.
+fn writes_to_stdout(output: Option<&std::path::Path>) -> bool {
+    output.is_none_or(|o| o.as_os_str() == "-")
+}
+
+/// The file for `--tee`: off with `--no-tee`, else `--tee`, else the config file's while the
+/// audio goes to stdout.
+fn resolve_tee(args: &Args, file: Option<&config::Config>, to_stdout: bool) -> Option<PathBuf> {
+    if args.no_tee {
+        return None;
+    }
+    args.tee
+        .clone()
+        .or_else(|| file.and_then(|f| f.tee.clone()).filter(|_| to_stdout))
+}
+
 fn config_error(e: &config::ConfigError) -> ExitCode {
     let details: Vec<&str> = e.details.iter().map(String::as_str).collect();
     log::error(&e.summary, &details);
@@ -230,14 +296,21 @@ fn capture_options(
     } else {
         file.and_then(|f| f.mic).unwrap_or(false)
     };
+    let output_rate = args
+        .rate
+        .or(file.and_then(|f| f.rate))
+        .unwrap_or(config::DEFAULT_RATE);
+    let tee = resolve_tee(&args, file, writes_to_stdout(args.output.as_deref()));
     Ok(CaptureOptions {
         bundle_ids,
         app_label,
         poll_interval: Duration::from_millis(args.poll_ms),
-        output_rate: args
-            .rate
-            .or(file.and_then(|f| f.rate))
-            .unwrap_or(config::DEFAULT_RATE),
+        output_rate,
+        tee,
+        tee_rate: args
+            .tee_rate
+            .or(file.and_then(|f| f.tee_rate))
+            .unwrap_or(output_rate),
         output: args.output,
         dir_format: file
             .and_then(|f| f.output_format)
@@ -333,7 +406,9 @@ mod tests {
 
     use clap::{CommandFactory, Parser};
 
-    use super::{Args, CaptureOptions, Format, capture_options, config, escape_tsv_field};
+    use super::{
+        Args, CaptureOptions, Format, capture_options, check_tee, config, escape_tsv_field,
+    };
 
     #[test]
     fn args_definition_is_valid() {
@@ -484,6 +559,70 @@ mod tests {
         assert!(parse("loud").is_err());
         assert_eq!(parse("-40").unwrap().mic_gain, Some(-40.0));
         assert_eq!(parse("40").unwrap().mic_gain, Some(40.0));
+    }
+
+    #[test]
+    fn tee_needs_the_audio_on_stdout() {
+        let check = |list: &[&str]| {
+            let args =
+                Args::try_parse_from([&["audiotail", "--app", "a.b"], list].concat()).unwrap();
+            check_tee(&args)
+        };
+        assert!(check(&["--tee", "rec.flac"]).is_ok());
+        assert!(check(&["--tee", "rec.flac", "-o", "-"]).is_ok());
+        assert!(check(&["--tee", "rec.flac", "-o", "a.wav"]).is_err());
+        assert!(check(&["--tee", "-"]).is_err());
+        assert!(check(&["-o", "a.wav"]).is_ok());
+    }
+
+    #[test]
+    fn force_needs_a_file() {
+        let parse =
+            |list: &[&str]| Args::try_parse_from([&["audiotail", "--app", "a.b"], list].concat());
+        assert!(parse(&["--force"]).is_err());
+        assert!(parse(&["--force", "-o", "a.wav"]).is_ok());
+        assert!(parse(&["--force", "--tee", "a.wav"]).is_ok());
+    }
+
+    #[test]
+    fn tee_rate_follows_the_rate_unless_set() {
+        let o = options(&["--app", "a.b", "--rate", "8000", "--tee", "a.flac"], None);
+        assert_eq!(o.tee.as_deref(), Some(std::path::Path::new("a.flac")));
+        assert_eq!(o.tee_rate, 8_000);
+        let o = options(
+            &["--app", "a.b", "--tee", "a.flac", "--tee-rate", "48000"],
+            Some("tee_rate = 44100\n"),
+        );
+        assert_eq!(o.tee_rate, 48_000);
+        let o = options(
+            &["--app", "a.b", "--tee", "a.flac"],
+            Some("tee_rate = 44100\n"),
+        );
+        assert_eq!(o.tee_rate, 44_100);
+        assert_eq!(options(&["--app", "a.b"], None).tee, None);
+    }
+
+    #[test]
+    fn tee_from_the_config_file_applies_only_on_stdout() {
+        let file = Some("tee = \"/rec/\"\n");
+        let rec = Some(PathBuf::from("/rec/"));
+        assert_eq!(options(&["--app", "a.b"], file).tee, rec);
+        assert_eq!(options(&["--app", "a.b", "-o", "-"], file).tee, rec);
+        assert_eq!(options(&["--app", "a.b", "-o", "a.wav"], file).tee, None);
+        assert_eq!(options(&["--app", "a.b", "--no-tee"], file).tee, None);
+        assert_eq!(
+            options(&["--app", "a.b", "--tee", "b.wav"], file).tee,
+            Some(PathBuf::from("b.wav"))
+        );
+        // The last of --tee and --no-tee wins.
+        assert_eq!(
+            options(&["--app", "a.b", "--tee", "b.wav", "--no-tee"], file).tee,
+            None
+        );
+        assert_eq!(
+            options(&["--app", "a.b", "--no-tee", "--tee", "b.wav"], file).tee,
+            Some(PathBuf::from("b.wav"))
+        );
     }
 
     #[test]
