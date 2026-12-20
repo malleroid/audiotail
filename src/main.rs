@@ -33,6 +33,8 @@ mod stdout_queue;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod targets;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod tracks;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod wav;
 
 use std::{

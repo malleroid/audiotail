@@ -1,4 +1,4 @@
-//! FLAC (16-bit mono) encoded frame by frame as the audio arrives. Like the WAV header, the
+//! FLAC (16-bit, mono or stereo) encoded frame by frame as the audio arrives. Like the WAV header, the
 //! STREAMINFO block is rewritten every few seconds and at the end, so a file cut off by a
 //! crash or `kill -9` still plays up to the last complete frame.
 
@@ -27,15 +27,19 @@ pub struct FlacWriter<W> {
     /// Rate, channels and bit depth; the rest is filled in when STREAMINFO is written.
     base_info: StreamInfo,
     sample_rate: usize,
+    channels: usize,
+    /// Frames per block.
     block_size: usize,
-    /// Samples waiting for a full block.
+    /// Samples waiting for a full block, interleaved.
     pending: Vec<i32>,
     framebuf: FrameBuf,
     context: Context,
     frames: usize,
+    /// Samples per channel written in frames.
     total_samples: usize,
     /// Smallest and largest frame written, in bytes.
     frame_sizes: Option<(usize, usize)>,
+    /// Samples per channel written since STREAMINFO was last rewritten.
     since_header_update: usize,
     bytes: MemSink<u8>,
 }
@@ -46,23 +50,26 @@ fn encode_error(e: impl std::fmt::Display) -> io::Error {
 
 impl<W: Write + Seek> FlacWriter<W> {
     /// Writes the stream marker and a STREAMINFO block with zero lengths.
-    pub fn new(inner: W, sample_rate: u32) -> io::Result<Self> {
+    pub fn new(inner: W, sample_rate: u32, channels: u16) -> io::Result<Self> {
+        let channels = usize::from(channels);
         let config = config::Encoder::default()
             .into_verified()
             .map_err(|(_, e)| encode_error(e))?;
         let block_size = config.block_size;
         let sample_rate = sample_rate as usize;
-        let base_info = StreamInfo::new(sample_rate, 1, BITS_PER_SAMPLE).map_err(encode_error)?;
-        let framebuf = FrameBuf::with_size(1, block_size).map_err(encode_error)?;
+        let base_info =
+            StreamInfo::new(sample_rate, channels, BITS_PER_SAMPLE).map_err(encode_error)?;
+        let framebuf = FrameBuf::with_size(channels, block_size).map_err(encode_error)?;
         let mut writer = Self {
             inner,
             config,
             base_info,
             sample_rate,
+            channels,
             block_size,
-            pending: Vec::with_capacity(block_size),
+            pending: Vec::with_capacity(block_size * channels),
             framebuf,
-            context: Context::new(BITS_PER_SAMPLE, 1),
+            context: Context::new(BITS_PER_SAMPLE, channels),
             frames: 0,
             total_samples: 0,
             frame_sizes: None,
@@ -77,15 +84,18 @@ impl<W: Write + Seek> FlacWriter<W> {
         Ok(writer)
     }
 
-    /// Appends samples; every full block becomes a frame in the file.
+    /// Appends samples, interleaved when there are two channels; every full block becomes a
+    /// frame in the file.
     pub fn write(&mut self, samples: &[i16]) -> io::Result<()> {
+        debug_assert_eq!(samples.len() % self.channels, 0);
+        let block_len = self.block_size * self.channels;
         let mut rest = samples;
         while !rest.is_empty() {
-            let take = rest.len().min(self.block_size - self.pending.len());
+            let take = rest.len().min(block_len - self.pending.len());
             self.pending
                 .extend(rest[..take].iter().map(|&s| i32::from(s)));
             rest = &rest[take..];
-            if self.pending.len() == self.block_size {
+            if self.pending.len() == block_len {
                 self.write_frame()?;
             }
         }
@@ -126,8 +136,9 @@ impl<W: Write + Seek> FlacWriter<W> {
             Some((min, max)) => (min.min(size), max.max(size)),
         });
         self.frames += 1;
-        self.total_samples += self.pending.len();
-        self.since_header_update += self.pending.len();
+        let frames = self.pending.len() / self.channels;
+        self.total_samples += frames;
+        self.since_header_update += frames;
         self.pending.clear();
         Ok(())
     }
@@ -191,7 +202,7 @@ mod tests {
     }
 
     fn encode(rate: u32, samples: &[i16], chunk: usize) -> Vec<u8> {
-        let mut w = FlacWriter::new(Cursor::new(Vec::new()), rate).unwrap();
+        let mut w = FlacWriter::new(Cursor::new(Vec::new()), rate, 1).unwrap();
         for piece in samples.chunks(chunk) {
             w.write(piece).unwrap();
         }
@@ -208,11 +219,37 @@ mod tests {
         let mut blocks = reader.blocks();
         let mut buffer = Vec::new();
         while let Ok(Some(block)) = blocks.read_next_or_eof(std::mem::take(&mut buffer)) {
-            assert_eq!(block.channels(), 1);
-            samples.extend(block.channel(0).iter().map(|&s| s as i16));
+            assert_eq!(block.channels(), info.channels);
+            // Interleaved again, as written.
+            for i in 0..block.duration() {
+                for ch in 0..block.channels() {
+                    samples.push(block.sample(ch, i) as i16);
+                }
+            }
             buffer = block.into_buffer();
         }
         (info, samples)
+    }
+
+    #[test]
+    fn stereo_decodes_to_the_same_interleaved_samples() {
+        let left = signal(2 * 4096 + 300);
+        // Unrelated to the left channel, as the apps and the microphone are.
+        let right: Vec<i16> = signal(left.len() + 7)[7..].iter().map(|s| s / 3).collect();
+        let samples: Vec<i16> = left
+            .iter()
+            .zip(&right)
+            .flat_map(|(&l, &r)| [l, r])
+            .collect();
+        let mut w = FlacWriter::new(Cursor::new(Vec::new()), 48_000, 2).unwrap();
+        for piece in samples.chunks(320) {
+            w.write(piece).unwrap();
+        }
+        w.finish().unwrap();
+        let (info, decoded) = decode(&w.into_inner().into_inner());
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.samples, Some(left.len() as u64));
+        assert_eq!(decoded, samples);
     }
 
     #[test]
@@ -256,7 +293,7 @@ mod tests {
     #[test]
     fn md5_is_set_only_at_the_end() {
         let samples = signal(5 * 16_000);
-        let mut w = FlacWriter::new(Cursor::new(Vec::new()), 16_000).unwrap();
+        let mut w = FlacWriter::new(Cursor::new(Vec::new()), 16_000, 1).unwrap();
         w.write(&samples).unwrap();
         let (info, _) = decode(w.get_ref().get_ref());
         assert_eq!(info.md5sum, [0; 16]);
@@ -269,7 +306,7 @@ mod tests {
     fn stream_info_is_rewritten_every_two_seconds_of_audio() {
         let rate = 16_000;
         let samples = signal(10 * rate);
-        let mut w = FlacWriter::new(Cursor::new(Vec::new()), rate as u32).unwrap();
+        let mut w = FlacWriter::new(Cursor::new(Vec::new()), rate as u32, 1).unwrap();
         // Just under two seconds in whole blocks: STREAMINFO still says zero.
         let blocks_under_two_seconds = (2 * rate - 1) / 4096;
         w.write(&samples[..blocks_under_two_seconds * 4096])
@@ -289,7 +326,7 @@ mod tests {
     fn a_file_cut_off_mid_frame_plays_up_to_the_last_full_frame() {
         let rate = 16_000;
         let samples = signal(6 * rate);
-        let mut w = FlacWriter::new(Cursor::new(Vec::new()), rate as u32).unwrap();
+        let mut w = FlacWriter::new(Cursor::new(Vec::new()), rate as u32, 1).unwrap();
         // 20 blocks; STREAMINFO was last rewritten after the 20th.
         let counted = 20 * 4096;
         w.write(&samples[..counted]).unwrap();
@@ -299,7 +336,7 @@ mod tests {
         // As after `kill -9` in the middle of writing the second of them: no finish.
         let mut file = w.get_ref().get_ref().clone();
         let first_extra_frame_end = {
-            let mut probe = FlacWriter::new(Cursor::new(Vec::new()), rate as u32).unwrap();
+            let mut probe = FlacWriter::new(Cursor::new(Vec::new()), rate as u32, 1).unwrap();
             probe.write(&samples[..counted + 4096]).unwrap();
             probe.get_ref().get_ref().len()
         };

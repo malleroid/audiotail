@@ -108,6 +108,7 @@ audiotail --app us.zoom.xos --tee call.flac --tee-rate 48000 | your-transcriber 
 - The file follows the rules of `-o`: the extension picks the format, and a directory gets an automatic name. `--force` overwrites an existing file.
 - `--tee-rate <HZ>` sets the file's sample rate. It defaults to `--rate`, so stdout can stay at 16000 Hz for speech recognition while the file keeps 48000 Hz.
 - `--tee` needs the audio on stdout, so it cannot be combined with `-o <FILE>`.
+- With `--mic`, the file has two channels: the apps on the left and the microphone on the right, after `--mic-gain`. stdout stays the mono mix. This keeps your own voice apart from the other side, for example to tell who spoke in a transcript. Without `--mic`, the file is mono.
 - If the reader of stdout goes away, audiotail warns and keeps recording into the file until it is stopped.
 - stdout is written from a thread of its own, so a slow reader does not hold up the file. If the reader falls more than 10 s behind, audiotail skips audio on stdout, not in the file, and warns.
 

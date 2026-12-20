@@ -49,7 +49,7 @@ enum Sink {
     Flac(Box<FlacWriter<File>>),
 }
 
-/// An open destination for 16-bit mono samples.
+/// An open destination for 16-bit samples: mono, or for a file also stereo (interleaved).
 pub struct Output {
     sink: Sink,
     /// The file's path, or `None` for stdout.
@@ -85,13 +85,15 @@ impl Output {
         Self::new(Sink::Queued(StdoutQueue::new(io::stdout(), limit)), None)
     }
 
-    /// Opens `path` for writing at `sample_rate`. `-` is stdout. An existing directory gets a
+    /// Opens `path` for writing at `sample_rate`, with `channels` interleaved (stdout is always
+    /// mono). `-` is stdout. An existing directory gets a
     /// file in `dir_format` named `<auto_stem>.<ext>` (or `<auto_stem>-2.<ext>`, ... when that
     /// exists). An existing file is an error unless `force` is set.
     pub fn open(
         path: &Path,
         force: bool,
         sample_rate: u32,
+        channels: u16,
         dir_format: Format,
         auto_stem: impl FnOnce() -> String,
     ) -> Result<Self, OpenError> {
@@ -120,11 +122,12 @@ impl Output {
         };
         let sink = match format {
             Format::Raw => Sink::Raw(file),
-            Format::Wav => {
-                Sink::Wav(WavWriter::new(file, sample_rate).map_err(|e| write_failed(&path, &e))?)
-            }
+            Format::Wav => Sink::Wav(
+                WavWriter::new(file, sample_rate, channels).map_err(|e| write_failed(&path, &e))?,
+            ),
             Format::Flac => Sink::Flac(Box::new(
-                FlacWriter::new(file, sample_rate).map_err(|e| write_failed(&path, &e))?,
+                FlacWriter::new(file, sample_rate, channels)
+                    .map_err(|e| write_failed(&path, &e))?,
             )),
         };
         Ok(Self::new(sink, Some(path)))
@@ -146,7 +149,7 @@ impl Output {
         self.path.as_deref()
     }
 
-    /// Writes `samples` as 16-bit. Returns `false` when a WAV file reached its size limit and
+    /// Writes `samples` as 16-bit, interleaved for a stereo file. Returns `false` when a WAV file reached its size limit and
     /// takes no more.
     pub fn write(&mut self, samples: &[f32]) -> io::Result<bool> {
         if let Sink::Flac(flac) = &mut self.sink {
@@ -349,7 +352,7 @@ mod tests {
     }
 
     fn open(path: &Path, force: bool) -> Result<Output, OpenError> {
-        Output::open(path, force, 16_000, Format::Wav, || {
+        Output::open(path, force, 16_000, 1, Format::Wav, || {
             "chrome-2026-12-13_1624".to_string()
         })
     }
@@ -389,7 +392,7 @@ mod tests {
         assert_eq!(output.size(), 48);
         drop(output);
         let bytes = fs::read(&wav).unwrap();
-        assert_eq!(bytes[..44], crate::wav::header(16_000, 4));
+        assert_eq!(bytes[..44], crate::wav::header(16_000, 1, 4));
         assert_eq!(bytes[44..], [0x00, 0x40, 0x00, 0xc0]);
 
         let raw = dir.join("a.raw");
@@ -415,15 +418,38 @@ mod tests {
     }
 
     #[test]
+    fn stereo_files_take_interleaved_samples() {
+        let dir = scratch_dir("stereo");
+        let wav = dir.join("a.wav");
+        let mut output = Output::open(&wav, false, 48_000, 2, Format::Wav, String::new).unwrap();
+        output.write(&[0.5, -0.5]).unwrap();
+        output.finish().unwrap();
+        drop(output);
+        let bytes = fs::read(&wav).unwrap();
+        assert_eq!(bytes[..44], crate::wav::header(48_000, 2, 4));
+        assert_eq!(bytes[44..], [0x00, 0x40, 0x00, 0xc0]);
+
+        let flac = dir.join("a.flac");
+        let mut output = Output::open(&flac, false, 48_000, 2, Format::Wav, String::new).unwrap();
+        output.write(&[0.5, -0.5, 0.0, 0.25]).unwrap();
+        output.finish().unwrap();
+        drop(output);
+        let mut reader = claxon::FlacReader::open(&flac).unwrap();
+        assert_eq!(reader.streaminfo().channels, 2);
+        let samples: Vec<i32> = reader.samples().map(Result::unwrap).collect();
+        assert_eq!(samples, [16384, -16384, 0, 8192]);
+    }
+
+    #[test]
     fn flac_above_its_rate_limit_is_refused_before_creating_the_file() {
         let dir = scratch_dir("flac_rate");
         let path = dir.join("a.flac");
-        let err = Output::open(&path, false, 192_000, Format::Wav, String::new)
+        let err = Output::open(&path, false, 192_000, 1, Format::Wav, String::new)
             .err()
             .unwrap();
         assert_eq!(err.summary, "FLAC takes rates up to 96000 Hz, not 192000");
         assert!(!path.exists());
-        assert!(Output::open(&path, false, 96_000, Format::Wav, String::new).is_ok());
+        assert!(Output::open(&path, false, 96_000, 1, Format::Wav, String::new).is_ok());
     }
 
     #[test]
@@ -466,14 +492,14 @@ mod tests {
         );
         drop(output);
         let bytes = fs::read(dir.join("chrome-2026-12-13_1624.wav")).unwrap();
-        assert_eq!(bytes, crate::wav::header(16_000, 0));
+        assert_eq!(bytes, crate::wav::header(16_000, 1, 0));
     }
 
     #[test]
     fn directory_gets_a_flac_name_when_asked_for() {
         let dir = scratch_dir("auto_name_flac");
         let output =
-            Output::open(&dir, false, 16_000, Format::Flac, || "meet".to_string()).unwrap();
+            Output::open(&dir, false, 16_000, 1, Format::Flac, || "meet".to_string()).unwrap();
         assert_eq!(output.path(), Some(dir.join("meet.flac").as_path()));
         drop(output);
         assert!(
@@ -483,7 +509,7 @@ mod tests {
         );
 
         // The FLAC rate limit applies to automatic names too.
-        let err = Output::open(&dir, false, 192_000, Format::Flac, String::new)
+        let err = Output::open(&dir, false, 192_000, 1, Format::Flac, String::new)
             .err()
             .unwrap();
         assert_eq!(err.summary, "FLAC takes rates up to 96000 Hz, not 192000");
