@@ -25,6 +25,8 @@ pub struct Chunk {
     pub app: Vec<f32>,
     /// The microphone, as many frames as `app`; empty without a microphone.
     pub mic: Vec<f32>,
+    /// When the first frame was captured, in host clock ticks, if Core Audio said.
+    pub host_time: Option<u64>,
 }
 
 /// The microphone permission, which macOS keeps per app (the terminal app for a CLI).
@@ -156,6 +158,7 @@ impl Capture {
             free.send(Chunk {
                 app: Vec::with_capacity(BUF_FRAMES),
                 mic: Vec::with_capacity(if mic.is_some() { BUF_FRAMES } else { 0 }),
+                host_time: None,
             })
             .expect("the pool channel is open and has room");
         }
@@ -356,7 +359,7 @@ extern "C" fn io_proc(
     _device: ca::Device,
     _now: &cat::AudioTimeStamp,
     input_data: &cat::AudioBufList<MAX_BUFFERS>,
-    _input_time: &cat::AudioTimeStamp,
+    input_time: &cat::AudioTimeStamp,
     _output_data: &mut cat::AudioBufList<1>,
     _output_time: &cat::AudioTimeStamp,
     ctx: Option<&mut IoCtx>,
@@ -381,6 +384,8 @@ extern "C" fn io_proc(
     };
     chunk.app.clear();
     chunk.mic.clear();
+    let host_time_valid = input_time.flags.0 & cat::AudioTimeStampFlags::HOST_TIME_VALID.0 != 0;
+    chunk.host_time = host_time_valid.then_some(input_time.host_time);
     let kept = frames.min(chunk.app.capacity());
     chunk
         .app

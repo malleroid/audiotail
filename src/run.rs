@@ -7,13 +7,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::RecvTimeoutError,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
     CaptureOptions,
     auto_stop::AutoStop,
     capture::{self, Capture, MicPermission},
+    clock,
+    events::{self, Event, Events},
     launch_services, log,
     mix::Mixer,
     output::{self, LocalTime, Output},
@@ -22,6 +24,7 @@ use crate::{
     silence::{SILENT_SECONDS, SilenceWatch},
     status::{self, AutoStopState, Status},
     targets::App,
+    timeline::{self, Step, Timeline},
     tracks::Tracks,
 };
 
@@ -56,6 +59,16 @@ const STDOUT_QUEUE_SECONDS: u32 = 10;
 /// file (and with `--tee` to a file as well as stdout), until the output closes or fills up,
 /// silence lasts `--stop-after-silence`, or a SIGINT / SIGTERM arrives.
 pub fn run(options: CaptureOptions) -> ExitCode {
+    let mut events = match &options.events {
+        None => Events::none(),
+        Some(path) => match Events::open(path) {
+            Ok(events) => events,
+            Err(e) => {
+                log::error(&e, &[]);
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let auto_stem = || auto_stem(&options.bundle_ids, options.app_label.as_deref());
     let open = |path: &Path, rate: u32, channels: u16| {
         Output::open(
@@ -119,7 +132,28 @@ pub fn run(options: CaptureOptions) -> ExitCode {
         signal(SIGTERM, request_stop);
     }
 
-    let mut code = stream(options, &mut outputs);
+    let described = Described {
+        rate: options.output_rate,
+        path: outputs.main.as_ref().and_then(Output::path).map_or_else(
+            || "null".to_string(),
+            |p| events::quote(&p.display().to_string()),
+        ),
+        tee: outputs.tee.as_ref().map_or_else(
+            || "null".to_string(),
+            |tee| {
+                events::object(|o| {
+                    o.str("path", &tee.name())
+                        .num("rate", u64::from(options.tee_rate))
+                        .num("channels", u64::from(tee.channels()))
+                })
+            },
+        ),
+    };
+    let (stop, length) = stream(options, &mut outputs, &mut events, &described);
+    let mut code = match stop {
+        Stop::Error => ExitCode::FAILURE,
+        _ => ExitCode::SUCCESS,
+    };
     log::end_status();
     // Also after a failed write: the WAV header then still covers what was written.
     for output in [outputs.tee.as_mut(), outputs.main.as_mut()]
@@ -138,7 +172,48 @@ pub fn run(options: CaptureOptions) -> ExitCode {
             }
         }
     }
+    events.emit(
+        Event::new("stopped", SystemTime::now())
+            .str("reason", stop.reason())
+            .millis("duration_ms", length),
+    );
     code
+}
+
+/// The outputs, as the `started` event tells them.
+struct Described {
+    /// The rate of stdout or the file of `--output`.
+    rate: u32,
+    /// The file of `--output` as JSON, or `null` for stdout.
+    path: String,
+    /// The file of `--tee` as a JSON object, or `null`.
+    tee: String,
+}
+
+/// Why the recording ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// SIGINT or SIGTERM.
+    Signal,
+    /// `--stop-after-silence`.
+    Silence,
+    /// The reader of stdout went away, without `--tee`.
+    StdoutClosed,
+    /// A WAV file reached its size limit.
+    SizeLimit,
+    Error,
+}
+
+impl Stop {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::Silence => "silence",
+            Self::StdoutClosed => "stdout_closed",
+            Self::SizeLimit => "size_limit",
+            Self::Error => "error",
+        }
+    }
 }
 
 /// Where the audio goes: `main` is stdout or the file of `--output`, `tee` the file of
@@ -152,6 +227,46 @@ impl Outputs {
     /// The output whose size the status line shows: the file, if any.
     fn shown(&self) -> Option<&Output> {
         self.tee.as_ref().or(self.main.as_ref())
+    }
+
+    /// Writes to the file of `--tee` with `write`, if there is one. Returns why to stop, if
+    /// the recording cannot go on.
+    fn write_tee(&mut self, write: impl FnOnce(&mut Output) -> io::Result<bool>) -> Option<Stop> {
+        let tee = self.tee.as_mut()?;
+        let result = write(tee);
+        match report(tee, result) {
+            Written::Ok => None,
+            Written::Full => Some(Stop::SizeLimit),
+            Written::Closed | Written::Failed => Some(Stop::Error),
+        }
+    }
+
+    /// Writes to stdout or the file of `--output` with `write`, unless stdout was closed
+    /// earlier. With `--tee`, a closed stdout is dropped and the recording goes on.
+    fn write_main(
+        &mut self,
+        events: &mut Events,
+        write: impl FnOnce(&mut Output) -> io::Result<bool>,
+    ) -> Option<Stop> {
+        let main = self.main.as_mut()?;
+        let result = write(main);
+        match report(main, result) {
+            Written::Ok => None,
+            Written::Closed => match &self.tee {
+                Some(tee) => {
+                    log::warning(
+                        &format!("stdout was closed; still recording to {}", tee.name()),
+                        &[],
+                    );
+                    events.emit(Event::new("stdout_closed", SystemTime::now()));
+                    self.main = None;
+                    None
+                }
+                None => Some(Stop::StdoutClosed),
+            },
+            Written::Full => Some(Stop::SizeLimit),
+            Written::Failed => Some(Stop::Error),
+        }
     }
 }
 
@@ -169,7 +284,12 @@ pub fn auto_stem(bundle_ids: &[String], short_name: Option<&str>) -> String {
     output::auto_stem(&label, LocalTime::now())
 }
 
-fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
+fn stream(
+    options: CaptureOptions,
+    outputs: &mut Outputs,
+    events: &mut Events,
+    described: &Described,
+) -> (Stop, Duration) {
     let CaptureOptions {
         bundle_ids,
         poll_interval,
@@ -179,9 +299,13 @@ fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
         mic_gain_db,
         ..
     } = options;
+    let mut timeline = Timeline::default();
     if mic_gain_db.is_some() && !check_mic_permission() {
-        return ExitCode::FAILURE;
+        return (Stop::Error, timeline.position());
     }
+    let mut stop = Stop::Signal;
+    // When the first sample was captured, set with the first chunk.
+    let mut started_at = SystemTime::UNIX_EPOCH;
     let mut mixer: Option<(f64, Mixer)> = None;
     let mut mixed = Vec::new();
     let mut auto_stop = stop_after_silence.map(AutoStop::new);
@@ -226,6 +350,7 @@ fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
                 ),
                 &[],
             );
+            stop = Stop::Silence;
             break;
         }
         if Instant::now() >= next_poll {
@@ -235,11 +360,12 @@ fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
                 &mut waiting_logged,
                 output_rate,
                 mic_gain_db.is_some(),
+                events,
             ) {
                 Ok(any_playing) => playing = any_playing,
                 Err(e) => {
                     log::error(&e, &[]);
-                    return ExitCode::FAILURE;
+                    return (Stop::Error, timeline.position());
                 }
             }
             if let Some(dropped) = capture.as_ref().map(Capture::take_dropped_frames)
@@ -254,11 +380,13 @@ fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
             if let Some(main) = &mut outputs.main {
                 let skipped = main.take_skipped();
                 if skipped > 0 {
+                    let length = Duration::from_secs_f64(skipped as f64 / f64::from(output_rate));
+                    events.emit(
+                        Event::new("stdout_skipped", SystemTime::now())
+                            .millis("duration_ms", length),
+                    );
                     log::warning(
-                        &format!(
-                            "skipped {:.1} s of audio on stdout",
-                            skipped as f64 / f64::from(output_rate)
-                        ),
+                        &format!("skipped {:.1} s of audio on stdout", length.as_secs_f64()),
                         &[&format!(
                             "The reader of stdout fell more than {STDOUT_QUEUE_SECONDS} s \
                              behind. The file still gets all of it."
@@ -286,7 +414,7 @@ fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
                 log::error("the capture stopped unexpectedly", &[]);
-                return ExitCode::FAILURE;
+                return (Stop::Error, timeline.position());
             }
         };
         if silence.observe(&chunk.app, capture.sample_rate(), playing) {
@@ -302,6 +430,61 @@ fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
                 ],
             );
         }
+
+        // Without a time from Core Audio, the time it arrived is close enough.
+        let at = chunk.host_time.unwrap_or_else(clock::host_now);
+        match timeline.before_chunk(clock::host_nanos(at)) {
+            Step::Start => {
+                started_at = clock::wall_time_at(at);
+                let text = clock::rfc3339(started_at);
+                for output in [outputs.tee.as_mut(), outputs.main.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Err(e) = output.set_started(&text) {
+                        log::error(
+                            &format!("writing to {} failed", output.name()),
+                            &[&e.to_string()],
+                        );
+                        return (Stop::Error, timeline.position());
+                    }
+                }
+                events.emit(
+                    Event::new("started", started_at)
+                        .num("rate", u64::from(described.rate))
+                        .num("channels", 1)
+                        .raw("path", &described.path)
+                        .raw("tee", &described.tee),
+                );
+            }
+            Step::Gap { offset, length } => {
+                if length >= Duration::from_secs(1) {
+                    log::info(
+                        &format!(
+                            "no audio for {:.1} s; filled with silence",
+                            length.as_secs_f64()
+                        ),
+                        &[],
+                    );
+                }
+                events.emit(
+                    Event::new("gap", started_at + offset)
+                        .millis("offset_ms", offset)
+                        .millis("duration_ms", length),
+                );
+                let tee_frames = timeline::frames(length, tee_rate);
+                let main_frames = timeline::frames(length, output_rate);
+                if let Some(s) = outputs
+                    .write_tee(|o| o.write_silence(tee_frames))
+                    .or_else(|| outputs.write_main(events, |o| o.write_silence(main_frames)))
+                {
+                    stop = s;
+                    break;
+                }
+            }
+            Step::OnTime => {}
+        }
+
         let signal: &[f32] = match mic_gain_db {
             Some(gain_db) if !chunk.mic.is_empty() => {
                 // A recreated capture may come with another sample rate.
@@ -357,40 +540,24 @@ fn stream(options: CaptureOptions, outputs: &mut Outputs) -> ExitCode {
             }
             (Some(_), None) => false,
         };
+        timeline.after_chunk(chunk.app.len(), capture.sample_rate());
         capture.recycle(chunk);
 
         // The file first: with --tee, stdout only queues the samples for its own thread.
-        if let Some(tee) = &mut outputs.tee {
-            let samples = if tee_own_samples {
-                &tee_samples
-            } else {
-                &resampled
-            };
-            match write(tee, samples) {
-                Written::Ok => {}
-                Written::Full | Written::Closed => break,
-                Written::Failed => return ExitCode::FAILURE,
-            }
-        }
-        if let Some(main) = &mut outputs.main {
-            match write(main, &resampled) {
-                Written::Ok => {}
-                Written::Closed => match &outputs.tee {
-                    Some(tee) => {
-                        log::warning(
-                            &format!("stdout was closed; still recording to {}", tee.name()),
-                            &[],
-                        );
-                        outputs.main = None;
-                    }
-                    None => break,
-                },
-                Written::Full => break,
-                Written::Failed => return ExitCode::FAILURE,
-            }
+        let tee_samples: &[f32] = if tee_own_samples {
+            &tee_samples
+        } else {
+            &resampled
+        };
+        if let Some(s) = outputs
+            .write_tee(|o| o.write(tee_samples))
+            .or_else(|| outputs.write_main(events, |o| o.write(&resampled)))
+        {
+            stop = s;
+            break;
         }
     }
-    ExitCode::SUCCESS
+    (stop, timeline.position())
 }
 
 /// How a write ended.
@@ -404,8 +571,9 @@ enum Written {
     Failed,
 }
 
-fn write(output: &mut Output, samples: &[f32]) -> Written {
-    match output.write(samples) {
+/// Reports a failed write, and tells how it ended.
+fn report(output: &Output, result: io::Result<bool>) -> Written {
+    match result {
         Ok(true) => Written::Ok,
         Ok(false) => {
             log::warning(
@@ -457,6 +625,7 @@ fn sync(
     waiting_logged: &mut bool,
     output_rate: u32,
     with_mic: bool,
+    events: &mut Events,
 ) -> Result<bool, String> {
     let targets = find_targets(apps)?;
     let objects: Vec<u32> = targets.iter().map(|p| p.object).collect();
@@ -466,7 +635,7 @@ fn sync(
         && current.processes() != objects
     {
         match current.set_processes(&objects) {
-            Ok(()) => log_targets(&targets, current, output_rate),
+            Ok(()) => log_targets(&targets, current, output_rate, events),
             Err(e) => {
                 log::warning("recreating the capture", &[&e]);
                 *capture = None;
@@ -477,7 +646,7 @@ fn sync(
     if capture.is_none() {
         match Capture::start(&objects, with_mic) {
             Ok(started) => {
-                log_targets(&targets, &started, output_rate);
+                log_targets(&targets, &started, output_rate, events);
                 *capture = Some(started);
                 *waiting_logged = false;
             }
@@ -550,7 +719,26 @@ fn tap_rate(capture: &Capture) -> u32 {
     capture.sample_rate().round() as u32
 }
 
-fn log_targets(targets: &[AudioProcess], capture: &Capture, output_rate: u32) {
+fn log_targets(targets: &[AudioProcess], capture: &Capture, output_rate: u32, events: &mut Events) {
+    let processes = events::array(targets.iter().map(|p| {
+        events::object(|o| {
+            let o = match p.pid {
+                Some(pid) => o.num("pid", u64::from(pid.unsigned_abs())),
+                None => o.raw("pid", "null"),
+            };
+            o.str("bundle_id", &p.bundle_id)
+        })
+    }));
+    events.emit(
+        Event::new("targets", SystemTime::now())
+            .raw("processes", &processes)
+            .raw(
+                "mic",
+                &capture
+                    .mic_name()
+                    .map_or_else(|| "null".to_string(), events::quote),
+            ),
+    );
     let tap_rate = tap_rate(capture);
     let mut lines: Vec<String> = targets
         .iter()
