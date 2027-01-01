@@ -86,6 +86,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
 
+  crate:
+    # After the binaries: a publish cannot be undone, and cargo binstall needs them.
+    needs: [release, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether the version is on crates.io already
+        id: published
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          if cargo info "audiotail@$VERSION" --registry crates-io; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.published.outputs.skip == 'false'
+        id: auth
+
+      # CI builds the package. Not here, where build scripts could get at the token.
+      - name: Publish to crates.io
+        if: steps.published.outputs.skip == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked --no-verify
+
   formula:
     needs: release
     runs-on: ubuntu-latest
