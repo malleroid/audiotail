@@ -136,6 +136,7 @@ Every event has `event` and `at` (local time, RFC 3339 with milliseconds). Event
 | `gap` | Silence was written for a stretch without audio | `offset_ms` (the position in the stream), `duration_ms` |
 | `stdout_skipped` | With `--tee`, audio was skipped on stdout because its reader fell behind; stdout is now behind the clock by that much | `duration_ms` |
 | `stdout_closed` | With `--tee`, the reader of stdout went away | |
+| `capture_restarted` | The capture was started over; `targets` follows, and `gap` once audio comes again | `reason` (`input_changed`, `stalled` or `tap_update_failed`) |
 | `stopped` | The recording ended | `reason` (`signal`, `silence`, `stdout_closed`, `size_limit` or `error`), `duration_ms` (the length of the stream) |
 
 ### Stop on silence
@@ -154,6 +155,13 @@ audiotail --app us.zoom.xos --mic -o call.wav
 - The microphone is recorded as it is, including while you are muted in the call app.
 - Both sources keep their own level. A limiter keeps the sum below -1 dBFS and acts only on loud peaks. If your voice is much quieter or louder than the apps, adjust it with `--mic-gain <DB>`, for example `--mic-gain 12`.
 - The microphone is the clock of the recording: the apps' audio is resampled to follow it, so that the two stay in step over long recordings.
+
+### Switching devices while recording
+
+- The apps' audio is taken before it reaches the output device, so switching between speakers and earphones does not affect the recording.
+- With `--mic`, audiotail follows the default input device. When it changes, including when you unplug the microphone in use and macOS picks another one, audiotail switches to the new device within about a second (`--poll-ms`). The moment of the switch is filled with silence, so the stream stays in step with the clock.
+- If audio stops coming for 2 seconds, audiotail warns and starts the capture over.
+- The built-in microphone of a MacBook records silence while the lid is closed.
 
 ## Config file
 

@@ -21,6 +21,7 @@ use crate::{
     output::{self, LocalTime, Output},
     processes::{self, AudioProcess},
     resample::Resampler,
+    restart::{self, Restart},
     silence::{SILENT_SECONDS, SilenceWatch},
     status::{self, AutoStopState, Status},
     targets::App,
@@ -323,7 +324,7 @@ fn stream(
     let mut tee_tracks: Option<Tracks> = None;
     let mut tee_resampler: Option<Resampler> = None;
     let mut tee_samples = Vec::new();
-    let mut waiting_logged = false;
+    let mut state = CaptureState::default();
     let mut playing = false;
     let mut silence = SilenceWatch::default();
     let mut resampled = Vec::new();
@@ -357,7 +358,7 @@ fn stream(
             match sync(
                 &mut apps,
                 &mut capture,
-                &mut waiting_logged,
+                &mut state,
                 output_rate,
                 mic_gain_db.is_some(),
                 events,
@@ -410,7 +411,10 @@ fn stream(
             continue;
         };
         let chunk = match capture.recv_timeout(timeout) {
-            Ok(chunk) => chunk,
+            Ok(chunk) => {
+                state.last_chunk = Some(Instant::now());
+                chunk
+            }
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
                 log::error("the capture stopped unexpectedly", &[]);
@@ -617,12 +621,27 @@ fn update_status(
     log::set_status(status::line(&status, width, log::status_color()));
 }
 
-/// Re-resolves the apps and their processes, and points the tap at them. Returns whether any
-/// of them is playing audio.
+/// What the poll keeps track of about the capture.
+#[derive(Default)]
+struct CaptureState {
+    /// "No matching process yet" was logged.
+    waiting_logged: bool,
+    /// When the last chunk came from the current capture; `None` before its first.
+    last_chunk: Option<Instant>,
+    /// The capture was dropped to start it over: a failure to start it is retried on the
+    /// next poll rather than ending the recording.
+    restarting: bool,
+    /// A failed retry was logged.
+    retry_logged: bool,
+}
+
+/// Re-resolves the apps and their processes, and points the tap at them; starts the capture
+/// over when the default input changed (with `--mic`) or audio stopped coming. Returns whether
+/// any of the apps is playing audio.
 fn sync(
     apps: &mut [WatchedApp],
     capture: &mut Option<Capture>,
-    waiting_logged: &mut bool,
+    state: &mut CaptureState,
     output_rate: u32,
     with_mic: bool,
     events: &mut Events,
@@ -631,6 +650,32 @@ fn sync(
     let objects: Vec<u32> = targets.iter().map(|p| p.object).collect();
     let playing = targets.iter().any(|p| p.running_output);
 
+    if let Some(current) = capture {
+        // One property read, and only with --mic.
+        let default_input = current
+            .mic_device()
+            .and_then(|_| capture::default_input_device());
+        let since_chunk = state.last_chunk.map(|t| t.elapsed());
+        if let Some(reason) =
+            restart::needs_restart(current.mic_device(), default_input, since_chunk)
+        {
+            match reason {
+                Restart::InputChanged => log::info(
+                    "the default input device changed; switching the microphone to it",
+                    &[],
+                ),
+                _ => log::warning(
+                    &format!(
+                        "no audio from the capture for {} s; starting it over",
+                        restart::STALL_LIMIT.as_secs()
+                    ),
+                    &[],
+                ),
+            }
+            start_over(capture, state, events, reason);
+        }
+    }
+
     if let Some(current) = capture
         && current.processes() != objects
     {
@@ -638,7 +683,7 @@ fn sync(
             Ok(()) => log_targets(&targets, current, output_rate, events),
             Err(e) => {
                 log::warning("recreating the capture", &[&e]);
-                *capture = None;
+                start_over(capture, state, events, Restart::TapUpdateFailed);
             }
         }
     }
@@ -648,19 +693,43 @@ fn sync(
             Ok(started) => {
                 log_targets(&targets, &started, output_rate, events);
                 *capture = Some(started);
-                *waiting_logged = false;
+                state.waiting_logged = false;
+                state.restarting = false;
+                state.retry_logged = false;
+                state.last_chunk = None;
             }
             // A tap may not accept an empty process list; wait for a process to show up.
             Err(e) if objects.is_empty() => {
-                if !*waiting_logged {
+                if !state.waiting_logged {
                     log::info("no matching process yet; waiting", &[&e]);
-                    *waiting_logged = true;
+                    state.waiting_logged = true;
+                }
+            }
+            // Devices may still be settling after a change; try again on the next poll.
+            Err(e) if state.restarting => {
+                if !state.retry_logged {
+                    log::warning("starting the capture again failed; retrying", &[&e]);
+                    state.retry_logged = true;
                 }
             }
             Err(e) => return Err(e),
         }
     }
     Ok(playing)
+}
+
+/// Drops the capture so that the poll starts a new one. The stream is kept in step: the time
+/// until audio comes again is filled with silence.
+fn start_over(
+    capture: &mut Option<Capture>,
+    state: &mut CaptureState,
+    events: &mut Events,
+    reason: Restart,
+) {
+    *capture = None;
+    state.last_chunk = None;
+    state.restarting = true;
+    events.emit(Event::new("capture_restarted", SystemTime::now()).str("reason", reason.reason()));
 }
 
 fn find_targets(apps: &mut [WatchedApp]) -> Result<Vec<AudioProcess>, String> {

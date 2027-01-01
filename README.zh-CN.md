@@ -136,6 +136,7 @@ audiotail --app us.zoom.xos --events /dev/fd/3 \
 | `gap` | 为没有音频的区间写入了静音时 | `offset_ms`（在录音中的位置）、`duration_ms` |
 | `stdout_skipped` | 使用 `--tee` 时，因读取端落后而跳过了 stdout 上的音频；stdout 会因此比实际时间晚这么多 | `duration_ms` |
 | `stdout_closed` | 使用 `--tee` 时，stdout 的读取端退出了 | |
+| `capture_restarted` | 重新创建了采集时；随后会出现 `targets`，音频恢复后还会出现 `gap` | `reason`（`input_changed`、`stalled` 或 `tap_update_failed`） |
 | `stopped` | 录音结束时 | `reason`（`signal`、`silence`、`stdout_closed`、`size_limit` 或 `error`）、`duration_ms`（录音的长度） |
 
 ### 无声时自动停止
@@ -154,6 +155,13 @@ audiotail --app us.zoom.xos --mic -o call.wav
 - 麦克风的声音会原样录下，即使你在通话应用中开了静音也一样。
 - 两路声音各自保持原有电平。限幅器会把混合后的信号控制在 -1 dBFS 以下，且只在峰值较大时才介入。如果你的声音明显比应用的声音小或大，可以用 `--mic-gain <DB>` 调整，例如 `--mic-gain 12`。
 - 录音以麦克风作为时钟基准：应用的声音会经过重采样来跟随麦克风，因此即使长时间录音，两者也不会逐渐错位。
+
+### 录音中切换设备
+
+- 应用的声音在到达输出设备之前就被采集，因此在扬声器和耳机之间切换不会影响录音。
+- 使用 `--mic` 时，audiotail 会跟随默认输入设备。默认输入发生变化时（包括拔下正在使用的麦克风、macOS 改用其他设备的情况），会在约 1 秒（`--poll-ms`）内切换到新设备。切换期间以静音填补，录音长度与实际经过的时间保持一致。
+- 如果音频中断 2 秒，audiotail 会给出警告并重新创建采集。
+- MacBook 合上盖子时，内置麦克风录到的是静音。
 
 ## 配置文件
 
