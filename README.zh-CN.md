@@ -22,6 +22,15 @@ brew install malleroid/tap/audiotail
 
 在 macOS 15 及更高版本上，Homebrew 会直接安装预编译的 bottle；在 macOS 14 上，则会用 Rust 从源码编译。
 
+也可以用 Cargo 从 crates.io 安装：
+
+```sh
+cargo install --locked audiotail  # 用较新的 stable 版 Rust 从源码编译
+cargo binstall audiotail         # 直接下载预编译的二进制文件
+```
+
+每个 [GitHub Release](https://github.com/malleroid/audiotail/releases) 中也附有适用于 Apple 芯片和 Intel 芯片 Mac 的预编译二进制文件。
+
 如果想自己构建，请克隆本仓库并运行 `cargo build --release`，生成的可执行文件位于 `target/release/audiotail`。
 
 ## 权限

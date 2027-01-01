@@ -22,6 +22,15 @@ brew install malleroid/tap/audiotail
 
 macOS 15 以降ではビルド済みのバイナリ（bottle）が入ります。macOS 14 では Homebrew が Rust でソースからビルドします。
 
+Cargo を使って crates.io から入れることもできます。
+
+```sh
+cargo install --locked audiotail  # 最近の stable の Rust でソースからビルドする
+cargo binstall audiotail         # ビルド済みのバイナリをダウンロードする
+```
+
+[GitHub の Release](https://github.com/malleroid/audiotail/releases) にも、Apple シリコンと Intel の Mac 向けのビルド済みバイナリを置いています。
+
 自分でビルドする場合は、この repo を clone して `cargo build --release` を実行してください。実行ファイルは `target/release/audiotail` に build されます。
 
 ## 権限の設定

@@ -6,7 +6,10 @@ rust-version = "1.101.0"
 description = "Stream the audio of selected macOS apps to stdout as PCM"
 repository = "https://github.com/malleroid/audiotail"
 license = "MIT"
-publish = false
+readme = "README.md"
+keywords = ["audio", "macos", "core-audio", "recording", "cli"]
+categories = ["command-line-utilities", "multimedia::audio", "os::macos-apis"]
+include = ["/src", "/Cargo.lock", "/LICENSE", "/README.md", "/README.ja.md", "/README.zh-CN.md"]
 
 [dependencies]
 clap = { version = "=4.6.10", features = ["derive"] }
@@ -23,6 +26,11 @@ cidre = { version = "=0.30.1", default-features = false, features = ["core_audio
 [profile.release]
 lto = true
 strip = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
 
 [dev-dependencies]
 claxon = "=0.4.3"
