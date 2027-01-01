@@ -65,6 +65,8 @@ pub struct Capture {
     processes: Vec<u32>,
     sample_rate: f64,
     mic_name: Option<String>,
+    /// The Core Audio object of the input device recorded as the microphone.
+    mic_device: Option<u32>,
     filled: mpsc::Receiver<Chunk>,
     free: mpsc::SyncSender<Chunk>,
     dropped_frames: Arc<AtomicU64>,
@@ -72,6 +74,7 @@ pub struct Capture {
 
 /// The default input device, as a sub device of the aggregate device.
 struct Mic {
+    device: u32,
     uid: arc::R<cf::String>,
     name: String,
     /// Channels of each of its input buffers.
@@ -109,11 +112,20 @@ impl Mic {
             ));
         }
         Ok(Self {
+            device: device.0.0,
             uid,
             name,
             channels,
         })
     }
+}
+
+/// The Core Audio object of the default input device now: a single property read.
+pub fn default_input_device() -> Option<u32> {
+    ca::System::default_input_device()
+        .ok()
+        .map(|d| d.0.0)
+        .filter(|&id| id != 0)
 }
 
 impl Capture {
@@ -194,6 +206,7 @@ impl Capture {
             tap,
             processes: processes.to_vec(),
             sample_rate,
+            mic_device: mic.as_ref().map(|m| m.device),
             mic_name: mic.map(|m| m.name),
             filled,
             free,
@@ -207,6 +220,11 @@ impl Capture {
 
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
+    }
+
+    /// The Core Audio object of the input device recorded as the microphone, if any.
+    pub fn mic_device(&self) -> Option<u32> {
+        self.mic_device
     }
 
     /// The name of the input device recorded as the microphone, if any.

@@ -26,6 +26,8 @@ mod pcm;
 mod processes;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod resample;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod restart;
 #[cfg(target_os = "macos")]
 mod run;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
