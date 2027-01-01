@@ -22,6 +22,15 @@ brew install malleroid/tap/audiotail
 
 Homebrew installs a prebuilt bottle on macOS 15 and later. On macOS 14, it builds audiotail from source with Rust.
 
+With Cargo, from crates.io:
+
+```sh
+cargo install --locked audiotail  # builds from source with a recent stable Rust
+cargo binstall audiotail         # downloads the prebuilt binary instead
+```
+
+Each [GitHub Release](https://github.com/malleroid/audiotail/releases) also has prebuilt binaries for Apple silicon and Intel Macs.
+
 To build it yourself, use `cargo build --release` in a clone of this repository. The binary is `target/release/audiotail`.
 
 ## Permissions
